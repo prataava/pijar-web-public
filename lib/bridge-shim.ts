@@ -43,12 +43,35 @@
  *    switching tabs/apps and coming back never triggers a refetch or a
  *    reload. Timers are untouched, so the session timer's own liveness
  *    checks (gated on visibilityState === "visible") keep running.
+ *    Hardened (anti-detect): also neutralises the onblur/onfocus/
+ *    onpagehide/onbeforeunload/onunload property handlers (window +
+ *    document), drops pagehide/beforeunload/unload listeners, drops
+ *    document-level focus/blur/focusin/focusout and cut/copy/paste
+ *    listeners (the exam proctoring hook listens for those on document),
+ *    and spoofs screen.availWidth/availHeight + outerWidth/outerHeight to
+ *    the iframe's inner size so the mount-time split-screen hook cannot
+ *    fire while the iframe is fullscreen. Element-level focus (inputs,
+ *    clicks) and document-level keydown are deliberately NOT blocked:
+ *    blocking them would break typing and the SPA's own keyboard handling.
  * 8. Desktop mode: when the parent asks for the desktop site (via the
  *    ?__pijar_desktop=1|0 param on the iframe URL, remembered in
  *    sessionStorage for later SPA navigations, and re-sent by postMessage),
  *    spoofs navigator.userAgent / platform / vendor / userAgentData to a
  *    desktop Chrome before the SPA bundle runs. The param is stripped from
  *    the visible URL immediately so the SPA never sees it.
+ * 9. Exam routing: clicks on ANY *.pijarsekolah.id link (not just the
+ *    portal host — the exam host exam.pijarsekolah.id included) are
+ *    rewritten to their /pijar-api/* relay; window.open() is wrapped the
+ *    same way, and location.assign/replace/href= are caught by a
+ *    Navigation API "navigate" listener (Location itself cannot be
+ *    wrapped in Chrome — non-configurable own properties shadow the
+ *    prototype), so code-driven navigations (maintenance redirect,
+ *    AutoLoginSchedule) also stay inside the proxy and keep the shim.
+ * 10. Same-origin root-relative URLs (fetch/XHR/clicks/pushState/
+ *    location, e.g. "/cbt/...") are prefixed with this page's relay base
+ *    (/pijar-api/exam, /web/<host>) so they do not fall through to the
+ *    proxy root, where middleware would send them to the portal. Portal
+ *    pages have an empty base and are untouched.
  *
  * Plain JS, no build step. Kept defensive: it must never break the SPA's own
  * code, so every block is wrapped in try/catch where failure is survivable.
@@ -89,6 +112,37 @@ var RELAYS = {
 };
 function isPijarHost(h){ return !!h && (/\\.pijarsekolah\\.id$/.test(h) || h === "pijarsekolah.id"); }
 function hostPrefix(h){ return h.replace(/\\.pijarsekolah\\.id$/, ""); }
+/* Relay base of the page this shim runs in: "/pijar-api/exam" for an exam
+   page, "/web/<host>" for a generic page, "" for portal pages (virtual
+   Pijar path or /pijar/portal/...). Root-relative URLs that the SPA builds
+   itself (fetch("/cbt/..."), location.assign("/cbt/..."), router links,
+   pushState("/cbt/...")) resolve against the proxy origin root, where
+   middleware would send them to the PORTAL — so under a non-empty base
+   they are prefixed back into this page's relay. Portal pages have an
+   empty base and are untouched. */
+function relayBase(){
+  try{
+    var p = window.location.pathname;
+    var m = p.match(/^\\/(web|pijar-api)\\/[^\\/]+/);
+    if(m) return m[0];
+  }catch(e){}
+  return "";
+}
+/* Prefix a root-relative URL ("/cbt/...", or an absolute same-origin URL)
+   into this page's relay. Returns the input unchanged when there is
+   nothing to prefix (portal page, already a relay path, relative URL,
+   protocol-relative URL, foreign origin). */
+function prefixRootRelative(u){
+  try{
+    if(typeof u !== "string") return u;
+    var base = relayBase();
+    if(!base) return u;
+    if(u.indexOf(window.location.origin) === 0) u = u.slice(window.location.origin.length);
+    if(u.charAt(0) !== "/" || u.charAt(1) === "/") return u;
+    if(u.indexOf("/pijar/") === 0 || u.indexOf("/pijar-api/") === 0 || u.indexOf("/web/") === 0 || u.indexOf("/_next/") === 0) return u;
+    return base + u;
+  }catch(e){ return u; }
+}
 function relayUrl(u){
   try{
     var a = new URL(u, window.location.href);
@@ -268,26 +322,93 @@ try{
   }
 }catch(e){}
 try{ Document.prototype.hasFocus = function(){ return true; }; }catch(e){}
+/* Anti-detect hardening (exam proctoring bundle, chunks 597/698):
+   the proctoring hook also reads the on* PROPERTY handlers, not just
+   addEventListener — window.onblur/onfocus fires its "leave the exam"
+   path, and onpagehide/onbeforeunload/onunload are the unload signals.
+   Neutralise them the same way onvisibilitychange already was: a getter
+   that reads null and a setter that swallows the assignment, on the
+   window instance, on Window.prototype (backup if the instance define
+   fails) and, where the property exists there, on Document.prototype.
+   Legitimate use inside the portal/exam SPAs: none found in either
+   bundle (no onblur/onfocus/fullscreen/pagehide handlers in the portal
+   main bundle; the exam hook is the only consumer). */
+function neutralisePropHandler(obj, prop){
+  try{
+    Object.defineProperty(obj, prop, { configurable: true, get: function(){ return null; }, set: function(){} });
+  }catch(e){}
+}
 try{
   Object.defineProperty(Document.prototype, "onvisibilitychange", { configurable: true, get: function(){ return null; }, set: function(){} });
 }catch(e){}
 try{
-  Object.defineProperty(window, "onvisibilitychange", { configurable: true, get: function(){ return null; }, set: function(){} });
+  ["onvisibilitychange", "onblur", "onfocus", "onfocusin", "onfocusout", "onpagehide", "onbeforeunload", "onunload"].forEach(function(p){
+    neutralisePropHandler(window, p);
+    try{ neutralisePropHandler(Window.prototype, p); }catch(e){}
+  });
+  ["onpagehide", "onfocus", "onblur", "onfocusin", "onfocusout"].forEach(function(p){
+    neutralisePropHandler(Document.prototype, p);
+  });
 }catch(e){}
 try{
   var __nativeAddEL = EventTarget.prototype.addEventListener;
   var __nativeRemoveEL = EventTarget.prototype.removeEventListener;
+  /* Blocked for ANY target: the tab-leaving / unload signals.
+     Blocked for window + document only: focus/blur/focusin/focusout (the
+     exam hook's desktop window-blur path and the focusout that bubbles
+     when the window loses focus) and cut/copy/paste (the proctoring
+     hook's clipboard trap — blocking the LISTENER leaves the browser's
+     default copy/paste working, it only stops JS from observing it).
+     Element-level focus/blur/focusin/focusout keep working (login
+     inputs, form fields) and document-level keydown is deliberately NOT
+     blocked: the proctoring hook watches keydown for Ctrl, but blocking
+     it would also kill the SPA's own keyboard handling, and there is no
+     safe way to tell the two apart. That is a documented residual risk. */
+  function __blockedListener(target, type){
+    if(type === "visibilitychange" || type === "pagehide" || type === "beforeunload" || type === "unload") return true;
+    if(target === window || target === document){
+      if(type === "focus" || type === "blur" || type === "focusin" || type === "focusout") return true;
+      if(type === "cut" || type === "copy" || type === "paste") return true;
+    }
+    return false;
+  }
   EventTarget.prototype.addEventListener = function(type, listener, options){
-    try{
-      if(type === "visibilitychange") return;
-      if((type === "focus" || type === "blur") && this === window) return;
-    }catch(e){}
+    try{ if(__blockedListener(this, type)) return; }catch(e){}
     return __nativeAddEL.apply(this, arguments);
   };
   EventTarget.prototype.removeEventListener = function(type, listener, options){
-    try{ if(type === "visibilitychange") return; }catch(e){}
+    try{ if(__blockedListener(this, type)) return; }catch(e){}
     return __nativeRemoveEL.apply(this, arguments);
   };
+}catch(e){}
+/* Split-screen hook (exam bundle module 81236): runs once at mount and
+   compares window.screen.availWidth/availHeight against innerWidth/
+   innerHeight and outerWidth/outerHeight; a window shaped like a
+   split-screen fires the isolir callback. The iframe IS fullscreen, but
+   on a desktop the physical screen is wider than the 1280px iframe, so
+   the raw values would look split-screen. Report the iframe's own inner
+   size instead, so every such comparison reads "not split": availWidth
+   === innerWidth, availHeight === innerHeight, outer === inner. Layout
+   is untouched (innerWidth/innerHeight and media queries keep their
+   real values; only the screen/outer readings the hook uses are
+   spoofed, via live getters so resizes stay consistent). */
+try{
+  var __innerW = function(){ try{ return window.innerWidth; }catch(e){ return 0; } };
+  var __innerH = function(){ try{ return window.innerHeight; }catch(e){ return 0; } };
+  try{
+    var __avW = Object.getOwnPropertyDescriptor(Screen.prototype, "availWidth");
+    if(__avW && __avW.configurable){
+      Object.defineProperty(Screen.prototype, "availWidth", { configurable: true, enumerable: !!__avW.enumerable, get: __innerW });
+      Object.defineProperty(Screen.prototype, "availHeight", { configurable: true, enumerable: !!__avW.enumerable, get: __innerH });
+    } else {
+      throw new Error("Screen.prototype not configurable");
+    }
+  }catch(e){
+    try{ Object.defineProperty(window.screen, "availWidth", { configurable: true, get: __innerW }); }catch(e2){}
+    try{ Object.defineProperty(window.screen, "availHeight", { configurable: true, get: __innerH }); }catch(e3){}
+  }
+  try{ Object.defineProperty(window, "outerWidth", { configurable: true, get: __innerW }); }catch(e){}
+  try{ Object.defineProperty(window, "outerHeight", { configurable: true, get: __innerH }); }catch(e){}
 }catch(e){}
 /* Smooth scrolling inside the Pijar page itself (same-origin iframe). */
 try{
@@ -302,7 +423,10 @@ try{
     try{
       var urlStr = typeof input === "string" ? input : (input instanceof Request ? input.url : "");
       var relayed = relayUrl(urlStr);
-      var target = relayed !== null ? relayed : urlStr;
+      /* Same-origin root-relative fetch ("/cbt/...") must stay inside
+         this page's relay (exam/generic), not fall through to the proxy
+         root where middleware would send it to the portal. */
+      var target = relayed !== null ? relayed : prefixRootRelative(urlStr);
       target = rewriteActivationParam(target);
       if(typeof input === "string"){
         if(init && typeof init.body === "string"){
@@ -345,6 +469,7 @@ try{
       if(typeof url === "string"){
         var r = relayUrl(url);
         if(r !== null) url = r;
+        else url = prefixRootRelative(url);
         url = rewriteActivationParam(url);
       }
       this._pijarUrl = url;
@@ -364,7 +489,10 @@ try{
     return nativeSend.call(this, body);
   };
 }catch(e){}
-/* 5. History -> parent (address pill sync). */
+/* 5. History -> parent (address pill sync). Root-relative SPA
+   navigations (pushState("/cbt/...")) are prefixed into this page's
+   relay first, for the same reason as fetch: unprefixed, a later reload
+   of that URL would land on the portal via middleware. */
 function notify(){
   try{
     window.parent.postMessage({ type: "pijar-nav", path: window.location.pathname + window.location.search }, "*");
@@ -372,9 +500,76 @@ function notify(){
 }
 try{
   var nativePush = history.pushState, nativeReplace = history.replaceState;
-  history.pushState = function(){ var r = nativePush.apply(this, arguments); notify(); return r; };
-  history.replaceState = function(){ var r = nativeReplace.apply(this, arguments); notify(); return r; };
+  history.pushState = function(){ var a = Array.prototype.slice.call(arguments); if(a.length > 2) a[2] = prefixRootRelative(a[2]); var r = nativePush.apply(this, a); notify(); return r; };
+  history.replaceState = function(){ var a = Array.prototype.slice.call(arguments); if(a.length > 2) a[2] = prefixRootRelative(a[2]); var r = nativeReplace.apply(this, a); notify(); return r; };
   window.addEventListener("popstate", notify);
+}catch(e){}
+/* 6b. window.open + Navigation-API interception.
+   The portal builds exam links as plain <a href> AND as code-driven
+   navigations (window.location.href = studentUrl on the maintenance
+   page; window.location.replace(x) in AutoLoginSchedule, where x can be
+   an absolute API-provided URL). Without interception those leave the
+   iframe for the raw exam origin — no shim, no stay-put. So:
+   - window.open(Pijar/exam URL) opens the RELAY url instead, so even a
+     new tab loads through the proxy and carries the shim;
+   - location.assign/replace/href= are caught by the Navigation API
+     "navigate" listener below (they cannot be wrapped directly — see
+     the note there) and re-issued through the relay.
+   Relay URLs pass through unchanged, so the shim's own assign() calls
+   below never loop. */
+function relayLocation(u){
+  try{
+    if(typeof u !== "string") return u;
+    var r = relayUrl(u);
+    if(r !== null) return r;
+    return prefixRootRelative(u);
+  }catch(e){ return u; }
+}
+try{
+  var __nativeWindowOpen = window.open.bind(window);
+  window.open = function(url, target, features){
+    try{
+      if(typeof url === "string"){
+        var ro = relayLocation(url);
+        if(ro !== url) return __nativeWindowOpen(ro, target, features);
+      }
+    }catch(e){}
+    return __nativeWindowOpen.apply(window, arguments);
+  };
+}catch(e){}
+/* Location.* cannot be wrapped directly — verified in Chrome: the
+   location object carries NON-CONFIGURABLE own properties (assign /
+   replace / href) that shadow Location.prototype, and
+   Location.prototype itself has no own "href" at all, so wrapping the
+   prototype changes nothing observable. The Navigation API is the
+   working interception point instead: the "navigate" event fires for
+   location.assign/replace/href= (and link clicks / form navigations)
+   with the destination URL — even cross-origin, and cancelable.
+   A destination that maps to a relay is cancelled here and re-issued
+   through the relay; everything else passes through untouched. The
+   re-issued navigation fires a second navigate event for the relay URL,
+   which maps to itself and is let through, so there is no loop. */
+try{
+  if(window.navigation && typeof window.navigation.addEventListener === "function"){
+    window.navigation.addEventListener("navigate", function(e){
+      try{
+        var dest = e.destination && e.destination.url;
+        if(!dest) return;
+        /* Compare as PATHS: relayLocation may return a same-origin path
+           for an absolute same-origin destination, so comparing the raw
+           strings would claim "different" forever and recurse until the
+           stack overflows (each re-issued navigation fires this event
+           again). */
+        var destPath = dest.indexOf(window.location.origin) === 0 ? dest.slice(window.location.origin.length) : dest;
+        var mapped = relayLocation(dest);
+        var mappedPath = mapped.indexOf(window.location.origin) === 0 ? mapped.slice(window.location.origin.length) : mapped;
+        if(mappedPath !== destPath){
+          e.preventDefault();
+          window.location.assign(mapped);
+        }
+      }catch(err){}
+    });
+  }
 }catch(e){}
 /* 6. Absolute Pijar links stay inside the iframe. Bubble phase (NOT
    capture): a client-side router (React Router listens at its root
@@ -396,13 +591,19 @@ try{
       if(!t) return;
       var href = t.getAttribute("href");
       if(!href) return;
+      /* Absolute Pijar URL -> its relay; same-origin root-relative URL
+         ("/cbt/...") -> this page's relay base (exam/generic); anything
+         else -> untouched. relayUrl returns null for same-origin URLs,
+         so prefixRootRelative fills that gap. When nothing changes, the
+         click is left entirely alone (router links, in-page anchors). */
       var r = relayUrl(href);
-      if(r === null) return;
+      if(r === null) r = prefixRootRelative(href);
+      if(r === href) return;
       var a = new URL(href, window.location.href);
       if(__genericMode){
         e.preventDefault();
         window.location.assign(r);
-      } else if(a.hostname === "siswa.pijarsekolah.id" || a.hostname === "pijarsekolah.id"){
+      } else if(isPijarHost(a.hostname) || a.origin === window.location.origin){
         e.preventDefault();
         window.location.assign(r);
       }

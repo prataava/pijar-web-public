@@ -64,6 +64,19 @@ function resolveAddress(raw: string): Target {
     const p = (rest || "/").split("#")[0] || "/";
     return { kind: "pijar", host: "", path: p };
   }
+  // Any other *.pijarsekolah.id host (e.g. exam.pijarsekolah.id/cbt/...)
+  // is a Pijar tab served through its /pijar-api/<service> relay — NOT a
+  // generic web tab, so the bridge shim (stay-put / anti-detect) stays in
+  // play. The shim reports the relay path back, and iframeSrc keeps it
+  // verbatim (no /pijar/portal prefix).
+  if (lowerFirst === "pijarsekolah.id" || lowerFirst.endsWith(".pijarsekolah.id")) {
+    const label =
+      lowerFirst === "pijarsekolah.id"
+        ? "pijarsekolah.id"
+        : lowerFirst.slice(0, -".pijarsekolah.id".length);
+    const p = (`/pijar-api/${label}${rest || "/"}`).split("#")[0] || "/";
+    return { kind: "pijar", host: "", path: p };
+  }
   if (first.includes(".")) {
     const p = (rest || "/").split("#")[0] || "/";
     return { kind: "web", host: lowerFirst, path: p };
@@ -78,13 +91,25 @@ function normalisePijarPath(raw: string): string {
   s = s.replace(/^https?:\/\//i, "");
   if (s.startsWith(REAL_HOST)) s = s.slice(REAL_HOST.length);
   if (s.startsWith(PORTAL_PREFIX)) s = s.slice(PORTAL_PREFIX.length);
+  // Relay paths (/pijar-api/exam/...) are already the tab's real path:
+  // keep them verbatim so a reload/tab-switch re-opens the same relay
+  // instead of prepending /pijar/portal (which would 404 on the portal).
+  if (s.startsWith("/pijar-api/")) return s.split("#")[0] || "/";
   if (!s.startsWith("/")) s = `/${s}`;
   return s.split("#")[0] || "/";
 }
 
 /** What the address pill shows for a tab (no scheme, like a browser omnibox). */
 function displayAddress(tab: Tab): string {
-  return tab.kind === "web" ? `${tab.host}${tab.path}` : `${REAL_HOST}${tab.path}`;
+  if (tab.kind === "web") return `${tab.host}${tab.path}`;
+  if (tab.path.startsWith("/pijar-api/")) {
+    const rest = tab.path.slice("/pijar-api/".length);
+    const slash = rest.indexOf("/");
+    const svc = slash === -1 ? rest : rest.slice(0, slash);
+    const tail = slash === -1 ? "" : rest.slice(slash);
+    return `${svc}.pijarsekolah.id${tail}`;
+  }
+  return `${REAL_HOST}${tab.path}`;
 }
 
 function titleFor(tab: Tab): string {
@@ -179,10 +204,14 @@ function IconExpand() {
  * the bridge shim reads it before the SPA bundle runs. Changing the param
  * reloads the iframe (same path, session kept via first-party cookies). */
 function iframeSrc(tab: Tab, desktop: boolean): string {
+  // Exam/API relay tabs keep their relay path verbatim; portal tabs get
+  // the /pijar/portal prefix; web tabs go through /web/<host>.
   const base =
     tab.kind === "web"
       ? `${WEB_PREFIX}/${tab.host}${tab.path}`
-      : `${PORTAL_PREFIX}${tab.path}`;
+      : tab.path.startsWith("/pijar-api/")
+        ? tab.path
+        : `${PORTAL_PREFIX}${tab.path}`;
   const sep = base.includes("?") ? "&" : "?";
   return `${base}${sep}__pijar_desktop=${desktop ? "1" : "0"}`;
 }
@@ -342,10 +371,9 @@ export default function Page() {
     [tabs, activeId],
   );
 
-  const realUrl =
-    activeTab.kind === "web"
-      ? `https://${activeTab.host}${activeTab.path}`
-      : `https://${REAL_HOST}${activeTab.path}`;
+  // "Real" URL for copy / open-in-browser: displayAddress already maps
+  // relay paths back to their upstream host (exam.pijarsekolah.id, ...).
+  const realUrl = `https://${displayAddress(activeTab)}`;
 
   const copyAddress = useCallback(async () => {
     try {

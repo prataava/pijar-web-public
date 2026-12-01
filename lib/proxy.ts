@@ -128,6 +128,71 @@ const HOP_HEADERS = new Set([
   "upgrade",
 ]);
 
+/** Relay prefix for an upstream Pijar host ("" = the virtual portal path).
+ *  Mirrors HOST_RELAYS + the generic fallback in rewriteLocation, so the
+ *  root-relative rewrite below always targets the same relay as the
+ *  absolute-URL rewrite. */
+function relayPrefixForHost(hostname: string): string {
+  if (hostname === PORTAL_HOST) return "";
+  const prefix = HOST_RELAYS[hostname];
+  if (prefix !== undefined) return prefix;
+  if (hostname === "pijarsekolah.id") return "/pijar-api/pijarsekolah.id";
+  if (hostname.endsWith(".pijarsekolah.id")) {
+    return `/pijar-api/${hostname.replace(/\.pijarsekolah\.id$/, "")}`;
+  }
+  return "";
+}
+
+/** Paths that are already relay paths (or this app's own): never re-prefix. */
+const ALREADY_RELAYED = /^\/(?:pijar\/|pijar-api\/|web\/|_next\/)/;
+
+/**
+ * Rewrite root-relative URLs in a proxied text body so they resolve inside
+ * the relay instead of at the proxy origin root.
+ *
+ * Why: the exam shell (exam.pijarsekolah.id) serves `<base href="/">` plus
+ * `src="/main.2.13.0....js"`, `href="/main.2.13.0....css"` and fonts as
+ * `url(/....woff2)` inside its CSS. Left alone, the browser resolves those
+ * against the proxy origin, middleware rewrites them to
+ * /pijar/portal/<path>, and upstream siswa answers 404 — the exam SPA
+ * never boots. The portal itself needs no rewrite (prefix "") because
+ * middleware already maps the proxy root to the portal.
+ *
+ * Covers: <base href>, src/href/action/poster/data attributes, srcset, and
+ * CSS url(...) — in HTML and in CSS/JS text bodies. Already-relayed paths
+ * (e.g. absolute Pijar URLs already rewritten by rewriteTextUrls) and
+ * protocol-relative URLs (//...) are left alone.
+ */
+function rewriteRootRelativeUrls(text: string, prefix: string): string {
+  if (!prefix) return text;
+  let out = text;
+  // <base href="/"> -> <base href="<prefix>/"> (also "/cbt/" -> "<prefix>/cbt/").
+  out = out.replace(
+    /(<base\b[^>]*?\bhref\s*=\s*["'])\/(?!\/)([^"']*?)(["'])/gi,
+    (m, pre, rest, q) => {
+      if (ALREADY_RELAYED.test(`/${rest}`)) return m;
+      return `${pre}${prefix}/${rest}${q}`;
+    },
+  );
+  // src="/..." href="/..." action="/..." poster="/..." data="/..."
+  out = out.replace(
+    /((?:src|href|action|poster|data)\s*=\s*["'])\/(?!\/|pijar\/|pijar-api\/|web\/|_next\/)/gi,
+    `$1${prefix}/`,
+  );
+  // srcset="/a.png 1x, /b.png 2x"
+  out = out.replace(
+    /(\ssrcset\s*=\s*["'])([^"']*)(["'])/gi,
+    (m, pre, val, q) =>
+      `${pre}${val.replace(/(^|,\s*)\/(?!\/|pijar\/|pijar-api\/|web\/|_next\/)/g, `$1${prefix}/`)}${q}`,
+  );
+  // CSS url(/...) — fonts/backgrounds inside stylesheets and <style>.
+  out = out.replace(
+    /url\(\s*(["']?)\/(?!\/|pijar\/|pijar-api\/|web\/|_next\/)/gi,
+    `url($1${prefix}/`,
+  );
+  return out;
+}
+
 function rewriteTextUrls(text: string): string {
   let out = text;
   // siswa host -> virtual path. The trailing-slash form first so
@@ -582,6 +647,11 @@ export async function proxyToGenericHost(
   }
   let text = decodeUpstreamText(buf);
   text = rewriteGenericUrls(text);
+  // Root-relative assets (/static/..., url(/...)) would otherwise resolve
+  // against the proxy origin root and land on the portal via middleware.
+  // <base href="/"> is rewritten too, so document-relative URLs also stay
+  // inside this host's relay.
+  text = rewriteRootRelativeUrls(text, `/web/${host}`);
   if (contentType.includes("javascript")) {
     text = stripJSIntegrity(text);
   }
@@ -747,6 +817,15 @@ export async function proxyToUpstream(
   const rawBuf = new Uint8Array(await upstream.arrayBuffer());
   let text = decodeUpstreamText(rawBuf);
   text = rewriteTextUrls(text);
+  // Root-relative URLs: the exam shell (and any other non-portal host)
+  // serves its bundle/CSS/fonts as /main....js, /....woff2 and
+  // <base href="/">. Without this they resolve to the proxy root and
+  // middleware sends them to the portal (404). Portal pages have prefix ""
+  // and are untouched — middleware already maps the proxy root to the portal.
+  text = rewriteRootRelativeUrls(
+    text,
+    relayPrefixForHost(new URL(upstreamOrigin).hostname),
+  );
   if (contentType.includes("javascript")) {
     text = stripJSIntegrity(text);
   }
