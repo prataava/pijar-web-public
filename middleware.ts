@@ -13,12 +13,16 @@ import type { NextRequest } from "next/server";
  * (/pijar/portal/<path>) so the page keeps working.
  *
  * The app's own routes are never rewritten: the root page (/), the /pijar/*
- * relay routes, Next.js internals (/_next/*) and this app's favicon.
+ * relay routes, Next.js internals (/_next/*), this app's favicon, and the
+ * external bridge shim (/shim.js, R2 — without this exclusion the shim
+ * request would be rewritten to /pijar/portal/shim.js and 404 upstream,
+ * leaving every proxied page without its stay-put/anti-detect protection).
  */
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
   if (
     pathname === "/" ||
+    pathname === "/shim.js" ||
     pathname.startsWith("/_next") ||
     pathname.startsWith("/pijar") ||
     pathname.startsWith("/web") ||
@@ -32,5 +36,5 @@ export function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next|pijar|web|favicon\\.svg).*)"],
+  matcher: ["/((?!_next|pijar|web|shim\\.js|favicon\\.svg).*)"],
 };

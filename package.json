@@ -1,1 +1,25 @@
-{"dependencies":{"next":"^15.5.0","react":"^19.1.0","react-dom":"^19.1.0","undici":"^8.14.0"},"description":"Chrome-like dark browser UI that embeds the Pijar Sekolah student login through a same-origin reverse proxy.","devDependencies":{"@types/node":"^22.0.0","@types/react":"^19.1.0","@types/react-dom":"^19.1.0","typescript":"^5.8.0"},"name":"pijar-web-public","private":true,"scripts":{"build":"next build","dev":"next dev","start":"next start"},"version":"1.0.0"}
+{
+  "dependencies": {
+    "next": "^15.5.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "undici": "^8.14.0"
+  },
+  "description": "Chrome-like dark browser UI that embeds the Pijar Sekolah student login through a same-origin reverse proxy.",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "terser": "^5.51.4",
+    "typescript": "^5.8.0"
+  },
+  "name": "pijar-web-public",
+  "private": true,
+  "scripts": {
+    "prebuild": "node scripts/minify-shim.cjs",
+    "build": "next build",
+    "dev": "next dev",
+    "start": "next start"
+  },
+  "version": "1.0.0"
+}
