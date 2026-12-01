@@ -187,10 +187,23 @@ function probeSummary(probe) {
     console.log("\n[test] A. exam shell delivery via /pijar-api/exam/");
     const shell = await rawGet("/pijar-api/exam/");
     check("exam shell via relay returns 200", shell.status === 200, `status=${shell.status}`);
-    check("exam shell carries the bridge shim", shell.body.includes("PORTAL_PREFIX") && shell.body.includes("relayBase") && shell.body.includes("__blockedListener"), "shim markers missing");
-    const shimAt = shell.body.indexOf("<script>");
-    const shimSnippet = shimAt === -1 ? "" : shell.body.slice(shimAt, shimAt + 400);
-    check("shim is the FIRST <script> in the served HTML", shimAt !== -1 && shimSnippet.includes("PORTAL_PREFIX"), shimAt === -1 ? "no script tag" : `first script at ${shimAt}`);
+    // R2/R3 (FASE 2, 1 Des 2026): shim is an external minified file, not inline.
+    // The shell must carry <script src="/shim.js?v=<hash>">, and the served
+    // /shim.js must contain the string tripwire markers (identifiers are mangled).
+    const shimSrc = (shell.body.match(/<script src="(\/shim\.js\?v=[0-9a-f]+)"><\/script>/) || [])[1];
+    let shimDetail = shimSrc || "no shim src tag";
+    let shimOk = false;
+    if (shimSrc) {
+      const shimJs = await rawGet(shimSrc);
+      const markers = ["visibilitychange", "fullscreenchange", "gesturestart", "wakeLock", "pointerLock", "popstate", "pijar-nav", "__pijar_desktop", "siswa.pijarsekolah.id", "beforeprint", "selectstart"];
+      const missing = markers.filter((m) => !shimJs.body.includes(m));
+      shimOk = shimJs.status === 200 && missing.length === 0;
+      shimDetail = `${shimSrc} status=${shimJs.status} bytes=${shimJs.body.length} missing=${missing.join(",") || "none"}`;
+    }
+    check("exam shell carries the bridge shim (external /shim.js + markers)", shimOk, shimDetail);
+    const shimAt = shell.body.indexOf("<script");
+    const shimSnippet = shimAt === -1 ? "" : shell.body.slice(shimAt, shimAt + 80);
+    check("shim is the FIRST <script> in the served HTML", /^<script src="\/shim\.js\?v=[0-9a-f]+"><\/script>/.test(shimSnippet), shimAt === -1 ? "no script tag" : shimSnippet);
     check("exam <base href> rewritten to relay", shell.body.includes('<base href="/pijar-api/exam/"'), (shell.body.match(/<base[^>]*>/i) || ["none"])[0]);
     const mainJs = (shell.body.match(/src="([^"]*main\.[^"]*\.js)"/) || [])[1];
     const mainCss = (shell.body.match(/href="([^"]*main\.[^"]*\.css)"/) || [])[1];
