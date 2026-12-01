@@ -56,9 +56,18 @@
  *    fullscreenchange/fullscreenerror listeners (any target, standard +
  *    webkit/moz) and spoofs fullscreenElement/fullscreenEnabled so the
  *    page always reads "still fullscreen" once fullscreen was requested,
- *    even when the browser really exits fullscreen on tab switch;
+ *    even when the browser really exits fullscreen on tab switch.
+ *    Option (c) (Dec 2026): on EXAM pages only (Pijar exam relay
+ *    /pijar-api/exam, or the generic strict-assessment host
+ *    asesmen-super-ketat.vercel.app) requestFullscreen is HELD — the
+ *    native call is never made, so the iframe never really enters
+ *    fullscreen and innerHeight never jumps (the strict site's 1s
+ *    resize poll can no longer strike on the exam-start transition);
+ *    exitFullscreen is held the same way. On NON-exam pages
  *    requestFullscreen keeps calling native but a rejection is swallowed
- *    into a resolved promise. popstate (Back-button trap), contextmenu,
+ *    into a resolved promise. popstate (Back-button trap — EXAM pages
+ *    only, FIX-HISTORY-BACK: the portal SPA's router needs popstate to
+ *    re-render on back/forward), contextmenu,
  *    dragstart, mouseleave/mouseout, pointerleave/pointerout,
  *    beforeprint/afterprint and selectstart listeners on window/document
  *    are dropped too (the shim's own popstate pill-sync is registered
@@ -158,6 +167,11 @@
  *    wrapped in Chrome — non-configurable own properties shadow the
  *    prototype), so code-driven navigations (maintenance redirect,
  *    AutoLoginSchedule) also stay inside the proxy and keep the shim.
+ *    History traversals (back/forward, navigationType "traverse") are
+ *    NEVER intercepted by that listener: their destination is already
+ *    a visited relay/virtual URL, and re-prefixing it builds a hybrid
+ *    URL (/web/<host>/smaspergcikinijakarta/login) — the history.back()
+ *    bug, FIX-HISTORY-BACK-WORKER.md.
  * 10. Same-origin root-relative URLs (fetch/XHR/clicks/pushState/
  *    location, e.g. "/cbt/...") are prefixed with this page's relay base
  *    (/pijar-api/exam, /web/<host>) so they do not fall through to the
@@ -218,6 +232,25 @@ function relayBase(){
     if(m) return m[0];
   }catch(e){}
   return "";
+}
+/* Option (c) exam-page detection: the fullscreen hold below applies ONLY
+   on exam pages — the real Pijar exam (relay base "/pijar-api/exam",
+   exam.pijarsekolah.id) and the generic strict-assessment test hosts
+   in EXAM_HOSTS (served from /web/<host>/...).
+   Every other page (portal, generic sites, video players) keeps the
+   old behaviour: native requestFullscreen is called and only a
+   rejection is swallowed. Uses relayBase() so the same parse that
+   routes root-relative URLs decides what counts as an exam page.
+   R4: add future strict-site hosts to EXAM_HOSTS only — never edit
+   the logic inside isExamPage(). */
+var EXAM_HOSTS = ["asesmen-super-ketat.vercel.app"];
+function isExamPage(){
+  try{
+    var base = relayBase();
+    if(base === "/pijar-api/exam") return true;
+    if(base.indexOf("/web/") === 0 && EXAM_HOSTS.indexOf(base.slice(5)) !== -1) return true;
+  }catch(e){}
+  return false;
 }
 /* Prefix a root-relative URL ("/cbt/...", or an absolute same-origin URL)
    into this page's relay. Returns the input unchanged when there is
@@ -472,9 +505,13 @@ try{
      listener either — instead the capture-phase swallow below stops
      only the proctoring combinations from reaching page code, so typing
      and the SPA's own keyboard handling keep working (see the keydown
-     block after the override). popstate is blocked for page code (the
-     strict site's Back-button trap) but the shim's own popstate pill
-     sync is registered through __addInternal, so it survives.
+     block after the override). popstate is blocked for page code ONLY
+     on exam pages (the strict site's Back-button trap) — on every
+     other page the Pijar portal SPA's client-side router (and any
+     SPA's) needs popstate to re-render on back/forward; blocking it
+     there freezes the route while the URL changes (FIX-HISTORY-BACK).
+     The shim's own popstate pill sync is registered through
+     __addInternal, so it survives on exam pages too.
      contextmenu/dragstart/mouseleave/mouseout are blocked for
      window/document only; element-level handlers keep working — except
      the copy/selection family (selectstart, contextmenu, dragstart,
@@ -506,7 +543,17 @@ try{
       if(type === "mouseleave" || type === "mouseout") return true;
       if(type === "pointerleave" || type === "pointerout") return true;
       if(type === "beforeprint" || type === "afterprint") return true;
-      if(type === "popstate") return true;
+      /* FIX-HISTORY-BACK: popstate is blocked ONLY on exam pages
+         (isExamPage: the Pijar exam relay + EXAM_HOSTS). The block
+         defeats a strict site's Back-button trap, but the Pijar portal
+         SPA drives its client-side router from a popstate listener
+         (the bundle's history lib registers "popstate" + "hashchange"
+         and reads history.state) — blocking it on the portal freezes
+         the route on back/forward: the URL changes to /login while the
+         page keeps rendering the Lupa Password form. Any SPA opened
+         through the generic relay has the same need. On exam pages the
+         block stays: the trap defense is load-bearing there. */
+      if(type === "popstate" && isExamPage()) return true;
       /* Network-state events: a strict site strikes on "offline"
          (real network drop). The portal's own network manager reads
          navigator.onLine directly and keeps working; only the event
@@ -830,17 +877,27 @@ try{
      check state before entering still read the truth), and
      fullscreenEnabled is always true, so any read — listener or
      polling — sees "still fullscreen";
-   - Element.prototype.requestFullscreen keeps calling the native
+   - Element.prototype.requestFullscreen: on EXAM pages (see
+     isExamPage) the native call is HELD — never invoked — and a
+     resolved promise is returned, so the iframe never really enters
+     fullscreen and innerHeight never jumps on the exam-start
+     transition (option (c), Dec 2026: the strict site's 1s
+     innerWidth/innerHeight poll struck 3/3 on that jump in 360px
+     desktop mode). On non-exam pages it keeps calling the native
      implementation, but a rejection (e.g. the parent iframe has no
      allowFullScreen) is swallowed into a resolved promise, so the page
      believes fullscreen was entered;
-   - document.exitFullscreen keeps calling native (a no-op resolve
-     when not actually fullscreen) so a finished exam can still "exit".
+   - document.exitFullscreen is held the same way on exam pages
+     (flag cleared, resolved promise, native never called); on
+     non-exam pages it keeps calling native (a no-op resolve when not
+     actually fullscreen) so a finished exam can still "exit".
    Note the allowFullScreen discrepancy (see the worker report):
    the parent iframe has no allowFullScreen, so native
    requestFullscreen SHOULD reject — yet the live test recorded a
    fullscreen violation. Whatever explains it, the four layers above
-   close every path. */
+   close every path — and on exam pages option (c) removes the real
+   fullscreen transition itself, so there is no size jump left for a
+   resize poll to catch. */
 try{
   /* Flag-based: false until requestFullscreen is called (fake or real),
      so a page that reads fullscreenElement before entering still sees
@@ -849,6 +906,11 @@ try{
   var __fsFake = false;
   var __fsEl = function(){ try{ return __fsFake ? document.documentElement : null; }catch(e){ return null; } };
   var __fsTrue = function(){ return true; };
+  /* R3: webkitIsFullScreen / mozFullScreen are flag-based like
+     fullscreenElement (false before any request, true after) — the
+     old unconditional true contradicted fullscreenElement === null
+     before entering, which a cross-checking page could detect. */
+  var __fsBool = function(){ try{ return __fsFake; }catch(e){ return false; } };
   function __spoofDocGetter(name, getter){
     try{
       var d = Object.getOwnPropertyDescriptor(Document.prototype, name);
@@ -865,14 +927,20 @@ try{
   __spoofDocGetter("fullscreenEnabled", __fsTrue);
   __spoofDocGetter("webkitFullscreenEnabled", __fsTrue);
   __spoofDocGetter("mozFullScreenEnabled", __fsTrue);
-  __spoofDocGetter("webkitIsFullScreen", __fsTrue);
-  __spoofDocGetter("mozFullScreen", __fsTrue);
+  __spoofDocGetter("webkitIsFullScreen", __fsBool);
+  __spoofDocGetter("mozFullScreen", __fsBool);
 }catch(e){}
 try{
   var __nativeRequestFS = Element.prototype.requestFullscreen;
   if(typeof __nativeRequestFS === "function"){
     Element.prototype.requestFullscreen = function(){
       try{ __fsFake = true; }catch(e){}
+      /* Option (c): on exam pages hold the native call entirely — the
+         iframe never really enters fullscreen, so innerHeight never
+         jumps and the strict site's resize poll cannot strike. The
+         page still reads fullscreenElement !== null (flag above) and
+         gets a resolved promise, so it believes it entered. */
+      try{ if(isExamPage()) return Promise.resolve(); }catch(e){}
       try{
         var p = __nativeRequestFS.apply(this, arguments);
         if(p && typeof p.then === "function"){
@@ -882,12 +950,16 @@ try{
       }catch(e){ return Promise.resolve(); }
     };
   }
-  ["webkitRequestFullscreen", "mozRequestFullScreen"].forEach(function(m){
+  /* R1: also wrap the legacy WebKit spelling "webkitRequestFullScreen"
+     (capital S, Safari <=5.x) alongside the modern lowercase one. */
+  ["webkitRequestFullscreen", "webkitRequestFullScreen", "mozRequestFullScreen"].forEach(function(m){
     try{
       var __nativePrefixed = Element.prototype[m];
       if(typeof __nativePrefixed === "function"){
         Element.prototype[m] = function(){
           try{ __fsFake = true; }catch(e){}
+          /* Option (c): same hold as the standard method (see above). */
+          try{ if(isExamPage()) return Promise.resolve(); }catch(e){}
           try{
             var p2 = __nativePrefixed.apply(this, arguments);
             if(p2 && typeof p2.then === "function"){
@@ -905,6 +977,11 @@ try{
   if(typeof __nativeExitFS === "function"){
     Document.prototype.exitFullscreen = function(){
       try{ __fsFake = false; }catch(e){}
+      /* Option (c): on exam pages hold the native call entirely, the
+         mirror of the requestFullscreen hold above — the page believes
+         it exited (flag cleared, resolved promise) while the browser
+         never leaves or enters real fullscreen. */
+      try{ if(isExamPage()) return Promise.resolve(); }catch(e){}
       try{
         var p = __nativeExitFS.apply(this, arguments);
         if(p && typeof p.then === "function"){
@@ -914,6 +991,27 @@ try{
       }catch(e){ return Promise.resolve(); }
     };
   }
+  /* Prefixed exits (webkitExitFullscreen / webkitCancelFullScreen legacy
+     / mozCancelFullScreen), same hold-on-exam-pages rule as the
+     standard method above. R1: legacy "webkitCancelFullScreen" included. */
+  ["webkitExitFullscreen", "webkitCancelFullScreen", "mozCancelFullScreen"].forEach(function(m){
+    try{
+      var __nativePrefixedExit = Document.prototype[m];
+      if(typeof __nativePrefixedExit === "function"){
+        Document.prototype[m] = function(){
+          try{ __fsFake = false; }catch(e){}
+          try{ if(isExamPage()) return Promise.resolve(); }catch(e){}
+          try{
+            var p2 = __nativePrefixedExit.apply(this, arguments);
+            if(p2 && typeof p2.then === "function"){
+              return p2.then(function(v){ return v; }, function(){ return undefined; });
+            }
+            return p2;
+          }catch(e){ return Promise.resolve(); }
+        };
+      }
+    }catch(e2){}
+  });
 }catch(e){}
 /* Pointer-lock spoof: same pattern as fullscreen. A proctoring page can
    request pointer lock on start and treat a pointerlockchange with
@@ -1256,7 +1354,8 @@ try{
   history.pushState = function(){ var a = Array.prototype.slice.call(arguments); if(a.length > 2) a[2] = prefixRootRelative(a[2]); var r = nativePush.apply(this, a); notify(); return r; };
   history.replaceState = function(){ var a = Array.prototype.slice.call(arguments); if(a.length > 2) a[2] = prefixRootRelative(a[2]); var r = nativeReplace.apply(this, a); notify(); return r; };
   /* Registered through the native bypass: "popstate" is blocked for page
-     code (strict-assessment Back-button trap), but the shim's own pill
+     code on exam pages only (strict-assessment Back-button trap,
+     FIX-HISTORY-BACK), but the shim's own pill
      sync must keep working. Falls back to a normal registration if the
      override block never ran (then nothing is blocked either). */
   try{
@@ -1276,7 +1375,14 @@ try{
      "navigate" listener below (they cannot be wrapped directly — see
      the note there) and re-issued through the relay.
    Relay URLs pass through unchanged, so the shim's own assign() calls
-   below never loop. */
+   below never loop. History traversals (back/forward) are NEVER
+   intercepted here (FIX-HISTORY-BACK-WORKER.md): a traversal's
+   destination is an entry the user already visited through the relay
+   — or the virtual Pijar path of the tab's first page (the login page
+   every tab starts on). Re-prefixing that destination with this
+   page's relay base produces a hybrid URL such as
+   /web/en.wikipedia.org/smaspergcikinijakarta/login, which fetches a
+   404 upstream and strands the iframe with no content. */
 function relayLocation(u){
   try{
     if(typeof u !== "string") return u;
@@ -1315,6 +1421,19 @@ try{
       try{
         var dest = e.destination && e.destination.url;
         if(!dest) return;
+        /* FIX-HISTORY-BACK: history traversals (back/forward) are NEVER
+           rewritten. The destination is a history entry the user already
+           visited — a relay URL, or the tab's first page (the virtual
+           Pijar login path). Re-prefixing it with this page's relay
+           base (relayLocation -> prefixRootRelative) turns it into a
+           hybrid URL (/web/<host>/smaspergcikinijakarta/login) that
+           404s upstream and strands the iframe with no content — and
+           the location.assign() below hijacks the traversal even
+           though traverse events are not cancelable (preventDefault
+           is a no-op for them). Only programmatic navigations
+           (navigationType push/replace: assign/replace/href=/clicks)
+           are mapped to the relay. */
+        if(e.navigationType === "traverse") return;
         /* Compare as PATHS: relayLocation may return a same-origin path
            for an absolute same-origin destination, so comparing the raw
            strings would claim "different" forever and recurse until the
