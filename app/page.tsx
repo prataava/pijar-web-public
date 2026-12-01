@@ -5,30 +5,74 @@ import { useCallback, useEffect, useRef, useState } from "react";
 const REAL_HOST = "siswa.pijarsekolah.id";
 const LOGIN_PATH = "/smaspergcikinijakarta/login";
 const PORTAL_PREFIX = "/pijar/portal";
+const WEB_PREFIX = "/web";
+const SEARCH_HOST = "www.google.com";
+
+type TabKind = "pijar" | "web";
 
 type Tab = {
   id: string;
+  kind: TabKind;
+  /** Pijar: virtual path ("/smaspergcikinijakarta/login"). Web: path on the host ("/wiki/..."). */
   path: string;
+  /** Web tabs only: the host (e.g. "example.com"). Empty for Pijar tabs. */
+  host: string;
   reloadKey: number;
 };
 
+type Target = { kind: TabKind; host: string; path: string };
+
 let tabSeq = 0;
-function newTab(path: string): Tab {
+function newTab(path: string, kind: TabKind = "pijar", host = ""): Tab {
   tabSeq += 1;
-  return { id: `tab-${Date.now()}-${tabSeq}`, path, reloadKey: 0 };
+  return { id: `tab-${Date.now()}-${tabSeq}`, kind, path, host, reloadKey: 0 };
 }
 
-function titleFor(path: string): string {
-  if (path === LOGIN_PATH || path.endsWith("/login")) return "Login Pijar";
-  const segs = path.split("/").filter(Boolean);
-  const last = segs.length > 0 ? segs[segs.length - 1] : "";
-  if (!last) return "Pijar Sekolah";
-  const pretty = decodeURIComponent(last).replace(/[-_]+/g, " ").trim();
-  return pretty.charAt(0).toUpperCase() + pretty.slice(1);
+function searchTarget(query: string): Target {
+  return {
+    kind: "web",
+    host: SEARCH_HOST,
+    path: `/search?q=${encodeURIComponent(query)}`,
+  };
 }
 
-/** Normalise whatever the user typed (or the SPA reported) into a virtual path. */
-function normalisePath(raw: string): string {
+/** Resolve whatever the user typed in the address bar into a tab target:
+ *  - a leading "/" -> Pijar path (existing behaviour)
+ *  - the Pijar host -> Pijar tab (existing behaviour)
+ *  - domain-like input, with or without scheme -> web tab via the generic relay
+ *  - plain words -> Google search (also via the relay) */
+function resolveAddress(raw: string): Target {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: "pijar", host: "", path: LOGIN_PATH };
+  if (trimmed.startsWith("/")) {
+    const p = trimmed.split("#")[0] || "/";
+    return { kind: "pijar", host: "", path: p };
+  }
+  let s = trimmed;
+  const scheme = s.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+  if (scheme) {
+    const name = (scheme[1] ?? "").toLowerCase();
+    if (name !== "http" && name !== "https") return searchTarget(trimmed);
+    s = s.slice(scheme[0].length);
+  }
+  s = s.replace(/^\/+/, "");
+  const slash = s.indexOf("/");
+  const first = slash === -1 ? s : s.slice(0, slash);
+  const rest = slash === -1 ? "" : s.slice(slash);
+  const lowerFirst = first.toLowerCase();
+  if (lowerFirst === REAL_HOST || lowerFirst.startsWith(`${REAL_HOST}:`)) {
+    const p = (rest || "/").split("#")[0] || "/";
+    return { kind: "pijar", host: "", path: p };
+  }
+  if (first.includes(".")) {
+    const p = (rest || "/").split("#")[0] || "/";
+    return { kind: "web", host: lowerFirst, path: p };
+  }
+  return searchTarget(trimmed);
+}
+
+/** Normalise whatever the iframe reported into a Pijar virtual path. */
+function normalisePijarPath(raw: string): string {
   let s = raw.trim();
   if (!s) return LOGIN_PATH;
   s = s.replace(/^https?:\/\//i, "");
@@ -36,6 +80,26 @@ function normalisePath(raw: string): string {
   if (s.startsWith(PORTAL_PREFIX)) s = s.slice(PORTAL_PREFIX.length);
   if (!s.startsWith("/")) s = `/${s}`;
   return s.split("#")[0] || "/";
+}
+
+/** What the address pill shows for a tab (no scheme, like a browser omnibox). */
+function displayAddress(tab: Tab): string {
+  return tab.kind === "web" ? `${tab.host}${tab.path}` : `${REAL_HOST}${tab.path}`;
+}
+
+function titleFor(tab: Tab): string {
+  if (tab.kind === "web") {
+    if (tab.host === SEARCH_HOST && tab.path.startsWith("/search")) {
+      return "Pencarian Google";
+    }
+    return tab.host;
+  }
+  if (tab.path === LOGIN_PATH || tab.path.endsWith("/login")) return "Login Pijar";
+  const segs = tab.path.split("/").filter(Boolean);
+  const last = segs.length > 0 ? segs[segs.length - 1] : "";
+  if (!last) return "Pijar Sekolah";
+  const pretty = decodeURIComponent(last).replace(/[-_]+/g, " ").trim();
+  return pretty.charAt(0).toUpperCase() + pretty.slice(1);
 }
 
 function IconHome() {
@@ -115,7 +179,10 @@ function IconExpand() {
  * the bridge shim reads it before the SPA bundle runs. Changing the param
  * reloads the iframe (same path, session kept via first-party cookies). */
 function iframeSrc(tab: Tab, desktop: boolean): string {
-  const base = `${PORTAL_PREFIX}${tab.path}`;
+  const base =
+    tab.kind === "web"
+      ? `${WEB_PREFIX}/${tab.host}${tab.path}`
+      : `${PORTAL_PREFIX}${tab.path}`;
   const sep = base.includes("?") ? "&" : "?";
   return `${base}${sep}__pijar_desktop=${desktop ? "1" : "0"}`;
 }
@@ -130,6 +197,7 @@ export default function Page() {
   const [copied, setCopied] = useState(false);
   const [addrDraft, setAddrDraft] = useState(`${REAL_HOST}${LOGIN_PATH}`);
   const addrFocused = useRef(false);
+  const addrInputRef = useRef<HTMLInputElement | null>(null);
   const iframeRefs = useRef<Record<string, HTMLIFrameElement | null>>({});
 
   const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0];
@@ -137,22 +205,42 @@ export default function Page() {
   // Keep the address pill in sync with the active tab (unless the user is typing).
   useEffect(() => {
     if (!addrFocused.current) {
-      setAddrDraft(`${REAL_HOST}${activeTab.path}`);
+      setAddrDraft(displayAddress(activeTab));
     }
-  }, [activeTab.id, activeTab.path]);
+  }, [activeTab]);
 
-  // The bridge shim inside the iframe postMessages its virtual path on every
+  // The bridge shim inside the iframe postMessages its path on every
   // History API navigation; match the message to its tab via event.source.
+  // Pijar pages report a virtual Pijar path; generic pages report /web/<host>/...
   useEffect(() => {
     function onMessage(e: MessageEvent) {
       const data = e.data as { type?: unknown; path?: unknown } | null;
       if (!data || data.type !== "pijar-nav" || typeof data.path !== "string") return;
-      const path = normalisePath(data.path);
+      const rawPath = data.path;
       for (const [id, frame] of Object.entries(iframeRefs.current)) {
         if (frame && frame.contentWindow === e.source) {
-          setTabs((prev) =>
-            prev.map((t) => (t.id === id && t.path !== path ? { ...t, path } : t)),
-          );
+          if (rawPath.startsWith(`${WEB_PREFIX}/`)) {
+            const rest = rawPath.slice(WEB_PREFIX.length + 1);
+            const slash = rest.indexOf("/");
+            const host = slash === -1 ? rest : rest.slice(0, slash);
+            const path = slash === -1 ? "/" : rest.slice(slash);
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.id === id && (t.kind !== "web" || t.host !== host || t.path !== path)
+                  ? { ...t, kind: "web" as const, host, path }
+                  : t,
+              ),
+            );
+          } else {
+            const path = normalisePijarPath(rawPath);
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.id === id && (t.kind !== "pijar" || t.path !== path)
+                  ? { ...t, kind: "pijar" as const, host: "", path }
+                  : t,
+              ),
+            );
+          }
           break;
         }
       }
@@ -161,11 +249,24 @@ export default function Page() {
     return () => window.removeEventListener("message", onMessage);
   }, []);
 
-  const navigateActive = useCallback((raw: string) => {
-    const path = normalisePath(raw);
-    setTabs((prev) => prev.map((t) => (t.id === activeId ? { ...t, path } : t)));
-    setAddrDraft(`${REAL_HOST}${path}`);
-  }, [activeId]);
+  const navigateActive = useCallback(
+    (raw: string) => {
+      const target = resolveAddress(raw);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeId
+            ? { ...t, kind: target.kind, host: target.host, path: target.path }
+            : t,
+        ),
+      );
+      setAddrDraft(
+        target.kind === "web"
+          ? `${target.host}${target.path}`
+          : `${REAL_HOST}${target.path}`,
+      );
+    },
+    [activeId],
+  );
 
   const reloadActive = useCallback(() => {
     setTabs((prev) =>
@@ -214,25 +315,37 @@ export default function Page() {
     setActiveId(tab.id);
     setMenuOpen(false);
     setSwitcherOpen(false);
+    // The new tab is for typing any link: focus the address bar right away.
+    // Synchronous (inside the click handler, not a timer): iOS Safari only
+    // shows the keyboard for a focus() that runs in the user gesture. The
+    // input element itself is shared across tabs, so it already exists.
+    addrInputRef.current?.focus();
+    addrInputRef.current?.select();
   }, []);
 
-  const closeTab = useCallback((id: string) => {
-    if (tabs.length <= 1) {
-      const fresh = newTab(LOGIN_PATH);
-      setTabs([fresh]);
-      setActiveId(fresh.id);
-      return;
-    }
-    const idx = tabs.findIndex((t) => t.id === id);
-    const next = tabs.filter((t) => t.id !== id);
-    setTabs(next);
-    if (id === activeId) {
-      const fallback = next[Math.max(0, idx - 1)] ?? next[0];
-      setActiveId(fallback.id);
-    }
-  }, [tabs, activeId]);
+  const closeTab = useCallback(
+    (id: string) => {
+      if (tabs.length <= 1) {
+        const fresh = newTab(LOGIN_PATH);
+        setTabs([fresh]);
+        setActiveId(fresh.id);
+        return;
+      }
+      const idx = tabs.findIndex((t) => t.id === id);
+      const next = tabs.filter((t) => t.id !== id);
+      setTabs(next);
+      if (id === activeId) {
+        const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+        setActiveId(fallback.id);
+      }
+    },
+    [tabs, activeId],
+  );
 
-  const realUrl = `https://${REAL_HOST}${activeTab.path}`;
+  const realUrl =
+    activeTab.kind === "web"
+      ? `https://${activeTab.host}${activeTab.path}`
+      : `https://${REAL_HOST}${activeTab.path}`;
 
   const copyAddress = useCallback(async () => {
     try {
@@ -272,15 +385,17 @@ export default function Page() {
             type="text"
             value={addrDraft}
             aria-label="Alamat"
+            placeholder="Cari atau ketik alamat web"
             spellCheck={false}
             autoComplete="off"
+            ref={addrInputRef}
             onFocus={(e) => {
               addrFocused.current = true;
               e.target.select();
             }}
             onBlur={() => {
               addrFocused.current = false;
-              setAddrDraft(`${REAL_HOST}${activeTab.path}`);
+              setAddrDraft(displayAddress(activeTab));
             }}
             onChange={(e) => setAddrDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -340,7 +455,7 @@ export default function Page() {
                 iframeRefs.current[tab.id] = el;
               }}
               src={iframeSrc(tab, desktopMode)}
-              title={titleFor(tab.path)}
+              title={titleFor(tab)}
               onLoad={(e) => notifyDesktopMode(e.currentTarget)}
               style={{ display: tab.id === activeTab.id ? "block" : "none" }}
             />
@@ -370,16 +485,13 @@ export default function Page() {
                 }}
               >
                 <div className="row-main">
-                  <div className="row-title">{titleFor(tab.path)}</div>
-                  <div className="row-sub">
-                    {REAL_HOST}
-                    {tab.path}
-                  </div>
+                  <div className="row-title">{titleFor(tab)}</div>
+                  <div className="row-sub">{displayAddress(tab)}</div>
                 </div>
                 <button
                   className="row-close"
                   type="button"
-                  aria-label={`Tutup tab ${titleFor(tab.path)}`}
+                  aria-label={`Tutup tab ${titleFor(tab)}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     closeTab(tab.id);
@@ -416,7 +528,10 @@ export default function Page() {
             <button
               className="menu-item"
               type="button"
-              onClick={() => setDesktopMode((v) => !v)}
+              onClick={() => {
+                setDesktopMode((v) => !v);
+                setMenuOpen(false);
+              }}
             >
               <IconDesktop /> Situs desktop
               {desktopMode && <span className="check">✓</span>}
@@ -445,8 +560,9 @@ export default function Page() {
             </button>
             <div className="menu-sep" />
             <div className="menu-note">
-              Login diteruskan lewat server aplikasi ini agar bisa dibuka di
-              dalam halaman.
+              Halaman apa pun dibuka lewat server aplikasi ini agar bisa tampil
+              di dalam halaman. Ketik alamat apa pun di tab baru untuk
+              membukanya di sini.
             </div>
           </div>
         </div>

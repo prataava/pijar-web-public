@@ -48,7 +48,8 @@ body {
     opacity 0.28s ease,
     max-height 0.28s ease,
     padding 0.28s ease,
-    border-color 0.28s ease;
+    border-color 0.28s ease,
+    border-bottom-width 0.28s ease;
 }
 
 /* ---------- Chrome hidden: toolbar collapses, content goes fullscreen ---------- */
@@ -59,6 +60,9 @@ body {
   padding-top: 0;
   padding-bottom: 0;
   border-bottom-color: transparent;
+  /* The 1px border-bottom stayed even at max-height 0, leaving the iframe
+     1px short of the viewport (719 vs 720). Width 0 removes it. */
+  border-bottom-width: 0;
   pointer-events: none;
 }
 .chrome-hidden .content-scroll {
@@ -432,6 +436,11 @@ body {
   }
   .addr-pill {
     height: 36px;
+  }
+  .addr-input {
+    /* 16px keeps iOS Safari from auto-zooming the page when the user taps
+       the address bar (or a new tab focuses it) on a phone. */
+    font-size: 16px;
   }
   .desktop-badge {
     display: none;

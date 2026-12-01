@@ -21,6 +21,7 @@ export function middleware(req: NextRequest) {
     pathname === "/" ||
     pathname.startsWith("/_next") ||
     pathname.startsWith("/pijar") ||
+    pathname.startsWith("/web") ||
     pathname === "/favicon.svg"
   ) {
     return NextResponse.next();
@@ -31,5 +32,5 @@ export function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next|pijar|favicon\\.svg).*)"],
+  matcher: ["/((?!_next|pijar|web|favicon\\.svg).*)"],
 };

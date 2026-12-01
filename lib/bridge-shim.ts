@@ -13,7 +13,11 @@
  *    relayed same-origin through /pijar/* or /pijar-api/* (the Pijar APIs only
  *    allow CORS from siswa.pijarsekolah.id, so the browser must never call them
  *    directly). Covers all 16 API hosts hardcoded in the bundle, plus a generic
- *    fallback for any other *.pijarsekolah.id host.
+ *    fallback for any other *.pijarsekolah.id host. In generic mode (page
+ *    served from /web/<host>/...) every absolute http(s) URL is relayed
+ *    through /web/<host> instead. URLs that are already same-origin (relay
+ *    paths, relative URLs) pass through untouched — re-relaying them would
+ *    double-prefix the host and break the request.
  * 3. Rewrites the login `school` field: the SPA builds it as
  *    window.location.origin + "/<tenant>", which under the proxy would be the
  *    proxy origin. Any JSON request body whose `school` starts with the proxy
@@ -28,7 +32,11 @@
  * 5. Intercepts pushState/replaceState/popstate and postMessages the virtual
  *    path to the parent window so the address pill stays in sync.
  * 6. Intercepts clicks on absolute Pijar links so navigation stays inside
- *    the iframe (via the virtual path) instead of leaving the app.
+ *    the iframe (via the virtual path) instead of leaving the app. In generic
+ *    mode every absolute http(s) link is intercepted the same way
+ *    (via /web/<host>). Bubble phase, and only when the click was NOT already
+ *    handled by a client-side router (defaultPrevented) — so router links
+ *    navigate without a full reload. Plain left-clicks only.
  * 7. Stay-put: always reports document.visibilityState "visible" /
  *    document.hidden false / hasFocus() true, and drops visibilitychange
  *    listeners (any target) plus window-level focus/blur listeners, so
@@ -50,6 +58,13 @@ export const BRIDGE_SHIM = `(function(){
 var PORTAL_PREFIX = "/pijar/portal";
 var SCHOOL_CANONICAL = "https://siswa.pijarsekolah.id/smaspergcikinijakarta";
 var LOGIN_URL_CANONICAL = SCHOOL_CANONICAL + "/login";
+/* Generic mode: the page is served from /web/<host>/... — any public site
+   typed in the address bar. In this mode every absolute http(s) URL is
+   relayed through /web/<host>; relative URLs resolve against the iframe URL
+   and hit the relay route naturally. Pijar-only rewrites (school body,
+   activation ?url=) are switched off in this mode. */
+var __genericMode = false;
+try{ __genericMode = window.location.pathname.indexOf("/web/") === 0; }catch(e){}
 /* Fixed relay routes (original brief) + generic /pijar-api/<service> routes
    for every other API host hardcoded in the bundle (research §3). */
 var RELAYS = {
@@ -77,6 +92,16 @@ function hostPrefix(h){ return h.replace(/\\.pijarsekolah\\.id$/, ""); }
 function relayUrl(u){
   try{
     var a = new URL(u, window.location.href);
+    /* Already same-origin (a relay path such as /web/<host>/... or a
+       relative Pijar path): leave it alone. Without this, generic mode
+       re-prefixed its own relay URLs into /web/<proxy-host>/web/... (a
+       400) and rewrote relative fetch() calls to a bogus host. */
+    if(a.origin === window.location.origin) return null;
+    if(__genericMode){
+      if(a.protocol !== "http:" && a.protocol !== "https:") return null;
+      var gtail = a.pathname + a.search + a.hash;
+      return "/web/" + a.hostname + (a.port ? ":" + a.port : "") + gtail;
+    }
     if(!isPijarHost(a.hostname)) return null;
     var tail = a.pathname + a.search + a.hash;
     if(a.hostname === "siswa.pijarsekolah.id") return tail === "" ? "/" : tail;
@@ -85,8 +110,10 @@ function relayUrl(u){
     return "/pijar-api/" + hostPrefix(a.hostname) + tail;
   }catch(e){ return null; }
 }
-/* Rewrite a JSON request body whose "school" was built from the proxy origin. */
+/* Rewrite a JSON request body whose "school" was built from the proxy origin.
+   Pijar mode only: in generic mode a third-party body must pass untouched. */
 function rewriteSchoolBody(body){
+  if(__genericMode) return body;
   if(typeof body !== "string" || body.indexOf("school") === -1) return body;
   try{
     var j = JSON.parse(body);
@@ -97,8 +124,10 @@ function rewriteSchoolBody(body){
   }catch(e){}
   return body;
 }
-/* Tenant lookup (?url=<current URL>) must also see the canonical school URL. */
+/* Tenant lookup (?url=<current URL>) must also see the canonical school URL.
+   Pijar mode only. */
 function rewriteActivationParam(u){
+  if(__genericMode) return u;
   try{
     if(typeof u === "string" && u.indexOf("/activation/v2/portal") !== -1){
       var a = new URL(u, window.location.href);
@@ -347,10 +376,22 @@ try{
   history.replaceState = function(){ var r = nativeReplace.apply(this, arguments); notify(); return r; };
   window.addEventListener("popstate", notify);
 }catch(e){}
-/* 6. Absolute Pijar links stay inside the iframe. */
+/* 6. Absolute Pijar links stay inside the iframe. Bubble phase (NOT
+   capture): a client-side router (React Router listens at its root
+   container, below document) gets the click first and preventDefaults it;
+   when it did, stay out of the way so the SPA navigates without a full
+   reload. The old capture-phase handler intercepted every absolute link
+   before the router ever saw it and forced a full iframe reload via
+   location.assign. Only plain left-clicks that would otherwise perform a
+   full navigation are intercepted; modifier / new-tab clicks keep native
+   behaviour. In generic mode every absolute http(s) link is intercepted
+   the same way (via /web/<host>). */
 try{
   document.addEventListener("click", function(e){
     try{
+      if(e.defaultPrevented) return;
+      if(e.button !== undefined && e.button !== 0) return;
+      if(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
       var t = e.target && e.target.closest ? e.target.closest("a[href]") : null;
       if(!t) return;
       var href = t.getAttribute("href");
@@ -358,12 +399,15 @@ try{
       var r = relayUrl(href);
       if(r === null) return;
       var a = new URL(href, window.location.href);
-      if(a.hostname === "siswa.pijarsekolah.id" || a.hostname === "pijarsekolah.id"){
+      if(__genericMode){
+        e.preventDefault();
+        window.location.assign(r);
+      } else if(a.hostname === "siswa.pijarsekolah.id" || a.hostname === "pijarsekolah.id"){
         e.preventDefault();
         window.location.assign(r);
       }
     }catch(err){}
-  }, true);
+  }, false);
 }catch(e){}
 /* Initial sync once loaded. */
 try{
