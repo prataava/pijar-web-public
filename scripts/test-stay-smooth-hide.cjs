@@ -180,9 +180,19 @@ function isPijarApi(url, resourceType) {
 
     // ---- Toggle desktop OFF: UA returns to normal, same page ----
     await page.getByRole("button", { name: "Menu" }).click();
+    // Mark the current iframe window first: the reload below commits only
+    // when the (slow, upstream-backed) proxied document arrives, and the
+    // username input exists in the STALE document until then — so wait
+    // for the marker to be gone (new window) instead of trusting
+    // waitFor on the input alone, which would read the old window's UA.
+    await page.evaluate(() => { document.querySelector("iframe").contentWindow.__toggleMarker = "old"; });
     await page.getByRole("button", { name: /Situs desktop/ }).click();
     await page.mouse.click(10, 10); // dismiss menu overlay (toggle leaves it open)
     await sleep(300);
+    await page.waitForFunction(() => {
+      const f = document.querySelector("iframe");
+      try { return f.contentWindow.__toggleMarker === undefined && !!f.contentDocument.querySelector('form input[name="username"]'); } catch { return false; }
+    }, { timeout: 60000 });
     await frame.locator('form input[name="username"]').waitFor({ timeout: 60000 });
     await sleep(1500);
     const visOff = await page.evaluate(() => {
@@ -193,10 +203,16 @@ function isPijarApi(url, resourceType) {
     check("desktop OFF: same page kept (still /login)", visOff.url.includes("/smaspergcikinijakarta/login"), visOff.url);
     // Toggle desktop back ON.
     await page.getByRole("button", { name: "Menu" }).click();
+    await page.evaluate(() => { document.querySelector("iframe").contentWindow.__toggleMarker = "old"; });
     await page.getByRole("button", { name: /Situs desktop/ }).click();
     await page.mouse.click(10, 10); // dismiss menu overlay
     await sleep(300);
+    await page.waitForFunction(() => {
+      const f = document.querySelector("iframe");
+      try { return f.contentWindow.__toggleMarker === undefined && !!f.contentDocument.querySelector('form input[name="username"]'); } catch { return false; }
+    }, { timeout: 60000 });
     await frame.locator('form input[name="username"]').waitFor({ timeout: 60000 });
+    await sleep(300);
     const visOn2 = await page.evaluate(() => document.querySelector("iframe").contentWindow.navigator.userAgent);
     check("desktop ON again: UA desktop Chrome restored", visOn2.includes("Windows NT 10.0") && visOn2.includes("Chrome/131"), visOn2.slice(0, 90));
 
