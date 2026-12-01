@@ -17,6 +17,9 @@ import type { NextRequest } from "next/server";
  * external bridge shim (/shim.js, R2 — without this exclusion the shim
  * request would be rewritten to /pijar/portal/shim.js and 404 upstream,
  * leaving every proxied page without its stay-put/anti-detect protection).
+ * P2-6: standard non-Pijar paths (/favicon.ico, /robots.txt, the manifest,
+ * /.well-known/*) are also excluded — they used to be rewritten to the
+ * portal and fire a slow upstream 404 on every page load.
  */
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
@@ -26,7 +29,11 @@ export function middleware(req: NextRequest) {
     pathname.startsWith("/_next") ||
     pathname.startsWith("/pijar") ||
     pathname.startsWith("/web") ||
-    pathname === "/favicon.svg"
+    pathname === "/favicon.svg" ||
+    pathname === "/favicon.ico" ||
+    pathname === "/robots.txt" ||
+    pathname === "/manifest.webmanifest" ||
+    pathname.startsWith("/.well-known/")
   ) {
     return NextResponse.next();
   }
@@ -36,5 +43,5 @@ export function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next|pijar|web|shim\\.js|favicon\\.svg).*)"],
+  matcher: ["/((?!_next|pijar|web|shim\\.js|favicon\\.svg|favicon\\.ico|robots\\.txt|manifest\\.webmanifest|\\.well-known).*)"],
 };

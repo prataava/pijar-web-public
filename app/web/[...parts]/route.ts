@@ -1,5 +1,5 @@
 import type { NextRequest } from "next/server";
-import { isAllowedGenericHost, proxyToGenericHost } from "@/lib/proxy";
+import { errorResponse, isAllowedGenericHost, proxyToGenericHost } from "@/lib/proxy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -21,13 +21,9 @@ async function handler(req: NextRequest, ctx: Ctx) {
   const { parts } = await ctx.params;
   const host = (parts?.[0] ?? "").toLowerCase();
   if (!host || !isAllowedGenericHost(host, req.headers.get("host"))) {
-    return new Response(
-      JSON.stringify({
-        success: false,
-        message: "Host tidak diizinkan untuk dibuka lewat web ini.",
-      }),
-      { status: 400, headers: { "content-type": "application/json" } },
-    );
+    // P2-4: navigasi iframe mendapat halaman error yang bisa dibaca +
+    // tombol muat ulang; pemanggil API tetap mendapat JSON.
+    return errorResponse(req, "Host tidak diizinkan untuk dibuka lewat web ini.", 400);
   }
   return proxyToGenericHost(req, host, parts?.slice(1) ?? []);
 }

@@ -25,6 +25,57 @@ function proxyBypassed(host: string): boolean {
     .some((entry) => host === entry || host.endsWith(`.${entry}`));
 }
 
+function getProxyAgent(proxyUrl: string): ProxyAgent {
+  if (!proxyAgent) {
+    // allowH2: false — HTTP/2 through the egress proxy to Vercel edge
+    // HANGS (proven 2 Dec 2026: `curl --http2` via the proxy to
+    // asesmen-super-ketat.vercel.app times out at 20 s, `curl --http1.1`
+    // answers 200 in 0.73 s; the relay hung identically at 15/30/60 s
+    // while plain-Node undici 8.14 with h2 disabled answered in <1 s).
+    // The Next.js-bundled undici offers ALPN ["h2", "http/1.1"] (h2
+    // first) by default, so Vercel negotiates h2 and the tunnel stalls.
+    // Forcing HTTP/1.1 removes the h2 path entirely. Pijar (non-Vercel)
+    // is unaffected — it was fast either way.
+    proxyAgent = new ProxyAgent({ uri: proxyUrl, allowH2: false });
+  }
+  return proxyAgent;
+}
+
+/** Flatten an undici error's cause chain into one string for matching. */
+function errorChainText(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let i = 0; i < 5 && cur instanceof Error; i++) {
+    parts.push(cur.message);
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return parts.join(" | ");
+}
+
+/**
+ * True when undici reports the egress proxy refused the CONNECT tunnel
+ * with 407 (cause chain: "Proxy response (407) !== 200 when HTTP
+ * Tunneling"). The credential in process.env is frozen at server start
+ * and the egress token rotates, so a 407 can only be fixed by restarting
+ * the server — retrying with the same credential is pointless.
+ */
+function isProxyAuthFailure(err: unknown): boolean {
+  return /Proxy response \(407\)/.test(errorChainText(err));
+}
+
+/**
+ * Per-attempt upstream timeout. Measured healthy upstream latency
+ * (2 Dec 2026, ~30 samples: curl, fresh Node via the same egress proxy,
+ * and the relay itself for Pijar) is 0.14–1.34 s, so 15 s is >10x
+ * headroom. The old single 60 s attempt let one poisoned pooled
+ * connection hang every request for a full minute (observed 2 Dec 2026:
+ * 12 consecutive 60.01 s timeouts on the generic relay while fresh
+ * processes through the same proxy answered in <1 s). Two attempts of
+ * 15 s bound the worst case at 30 s, tighter than the old 60 s.
+ */
+const UPSTREAM_ATTEMPT_TIMEOUT_MS = 15_000;
+const UPSTREAM_MAX_ATTEMPTS = 2;
+
 async function upstreamFetch(
   url: string,
   init: RequestInit,
@@ -35,19 +86,48 @@ async function upstreamFetch(
     process.env.HTTP_PROXY ||
     process.env.http_proxy;
   const host = new URL(url).hostname;
-  if (proxyUrl && !proxyBypassed(host)) {
-    if (!proxyAgent) proxyAgent = new ProxyAgent(proxyUrl);
-    // Undici's RequestInit body type is narrower than Next's (no
-    // ReadableStream); our callers only ever pass an ArrayBuffer body, so
-    // the cast is safe.
-    const undiciInit = {
-      ...init,
-      dispatcher: proxyAgent,
-      signal: AbortSignal.timeout(60_000),
-    } as Parameters<typeof undiciFetch>[1];
-    return (await undiciFetch(url, undiciInit)) as unknown as Response;
+  const useProxy = !!proxyUrl && !proxyBypassed(host);
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= UPSTREAM_MAX_ATTEMPTS; attempt++) {
+    try {
+      const signal = AbortSignal.timeout(UPSTREAM_ATTEMPT_TIMEOUT_MS);
+      if (useProxy) {
+        // Undici's RequestInit body type is narrower than Next's (no
+        // ReadableStream); our callers only ever pass an ArrayBuffer body, so
+        // the cast is safe.
+        const undiciInit = {
+          ...init,
+          dispatcher: getProxyAgent(proxyUrl as string),
+          signal,
+        } as Parameters<typeof undiciFetch>[1];
+        return (await undiciFetch(url, undiciInit)) as unknown as Response;
+      }
+      return fetch(url, { ...init, signal });
+    } catch (err) {
+      lastErr = err;
+      if (isProxyAuthFailure(err)) {
+        console.error(
+          `[proxy] egress proxy rejected credentials (407) for ${host}: ` +
+            `restart the server to pick up rotated proxy credentials; not retrying.`,
+        );
+        throw err;
+      }
+      if (attempt < UPSTREAM_MAX_ATTEMPTS) {
+        // Drop the pooled agent before retrying: a stale / half-open
+        // pooled connection to the egress proxy makes every subsequent
+        // request hang identically, while a fresh agent opens a new
+        // connection and succeeds. No agent exists on the direct path.
+        if (useProxy) proxyAgent = null;
+        console.error(
+          `[proxy] upstream fetch attempt ${attempt} failed for ${host}, ` +
+            `retrying with a fresh agent: ${errorChainText(err)}`,
+        );
+        continue;
+      }
+      throw err;
+    }
   }
-  return fetch(url, { ...init, signal: AbortSignal.timeout(60_000) });
+  throw lastErr;
 }
 
 /**
@@ -57,10 +137,15 @@ async function upstreamFetch(
  * - Forwards method, query string, headers (minus hop-by-hop ones) and body
  *   to the upstream Pijar host, streams the response back with its status.
  * - Strips X-Frame-Options and Content-Security-Policy (frame-ancestors /
- *   connect-src would otherwise block iframing and same-origin API calls).
+ *   connect-src would otherwise block iframing and same-origin API calls),
+ *   plus Permissions-Policy / COOP / COEP (P2-18): an upstream
+ *   `Permissions-Policy: fullscreen=()` would otherwise switch off
+ *   fullscreen from the upstream side even with a permissive iframe.
  * - Rewrites Set-Cookie: drops any Domain attribute so the cookie binds to
  *   this app's origin as a first-party cookie, keeps Secure, and forces
- *   SameSite=Lax when none is present. Handles multiple Set-Cookie headers.
+ *   SameSite=Lax when none is present. Pijar cookies are normalised to
+ *   Path=/ (P2-16) so a narrow upstream Path can never silently lose the
+ *   session on other relay paths. Handles multiple Set-Cookie headers.
  * - Rewrites absolute https://*.pijarsekolah.id URLs inside textual responses
  *   (JS / JSON / HTML / text) to the matching /pijar/* relay, so code that
  *   builds URLs outside fetch/XHR still stays same-origin. Root-relative
@@ -150,6 +235,22 @@ const HOP_HEADERS = new Set([
   "trailer",
   "transfer-encoding",
   "upgrade",
+  // Next.js adds x-forwarded-* (plus RFC 7239 `forwarded`) to the
+  // incoming request, describing the hop TO this app. Forwarding them
+  // upstream is wrong — and it BREAKS upstream: proven 2 Dec 2026, the
+  // generic relay to asesmen-super-ketat.vercel.app hangs until the
+  // 15 s timeout exactly when these four headers are present
+  // (x-forwarded-for: ::1, x-forwarded-host: localhost:3230,
+  // x-forwarded-port: 3230, x-forwarded-proto: http), while the identical
+  // request without them answers 200 in <1 s (proven 2 Dec 2026 by an
+  // in-process A/B test with vs without these headers). Vercel's edge
+  // stalls on the foreign x-forwarded-host; the relay must never forward
+  // hop metadata.
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-port",
+  "x-forwarded-proto",
+  "forwarded",
 ]);
 
 /** Headers stripped ONLY on the generic relay (proxyToGenericHost): the
@@ -464,8 +565,19 @@ function decodeUpstreamText(buf: Uint8Array): string {
 
 const STATIC_EXT = /\.(?:js|mjs|css|png|jpe?g|gif|webp|svg|avif|woff2?|ttf|eot|otf|ico)$/i;
 /** Version or content hash embedded in the filename: main.1.23.3.js,
- *  app.ab12cd34.css. Unversioned names (main.css, firebase.js) never match. */
-const FINGERPRINT = /[.-](?:\d+\.\d+\.\d+|[0-9a-f]{8,})(?:[.-]|$)/;
+ *  app.ab12cd34.css. Unversioned names (main.css, firebase.js) never match.
+ *  P2-12: a bare 8-digit run is NOT a hash — photo-20240101.jpg (a date)
+ *  used to match [0-9a-f]{8,} and get `immutable` for a year, serving a
+ *  stale file if upstream replaced its content under the same name. A hex
+ *  run only counts when it contains at least one a–f letter. */
+const VERSIONED_NAME = /[.-]\d+\.\d+\.\d+(?:[.-]|$)/;
+const HASHED_NAME = /[.-]([0-9a-f]{8,})(?:[.-]|$)/;
+
+function hasFingerprint(name: string): boolean {
+  if (VERSIONED_NAME.test(name)) return true;
+  const m = HASHED_NAME.exec(name);
+  return !!m && /[a-f]/.test(m[1] ?? "");
+}
 
 /** True when this response may be cached by the browser for a year. */
 function isImmutableAsset(
@@ -481,8 +593,13 @@ function isImmutableAsset(
   if (contentType.includes("text/html") || contentType.includes("json")) {
     return false;
   }
+  // P2-12: never grant a 1-year immutable cache to a response upstream
+  // explicitly marked no-store / no-cache — the upstream author is saying
+  // this content may change under the same name.
+  const upstreamCache = upstream.headers.get("cache-control") || "";
+  if (/no-store|no-cache/i.test(upstreamCache)) return false;
   const last = pathSegments[pathSegments.length - 1] ?? "";
-  return STATIC_EXT.test(last) && FINGERPRINT.test(last);
+  return STATIC_EXT.test(last) && hasFingerprint(last);
 }
 
 function applyStaticCache(
@@ -494,6 +611,13 @@ function applyStaticCache(
   hasSetCookie: boolean,
   allowShortCache = false,
 ): void {
+  // P2-12: an upstream `no-store` is a hard prohibition — never turn it
+  // into any browser cache, immutable or short. (`no-cache` still allows
+  // the Pijar short-cache allow-list below: that is the deliberate R1
+  // override for known-stable per-release assets, capped at 1 h — but it
+  // never grants `immutable`; see isImmutableAsset.)
+  const upstreamCache = upstream.headers.get("cache-control") || "";
+  if (/no-store/i.test(upstreamCache)) return;
   if (isImmutableAsset(req, upstream, pathSegments, contentType, hasSetCookie)) {
     resHeaders.set(
       "cache-control",
@@ -659,7 +783,10 @@ function rewriteGenericUrls(text: string): string {
     /https?:\/\/([A-Za-z0-9._~:!$&'()*+,;=%@-]+)(?=[/?#"'\s>]|$)/g,
     "/web/$1",
   );
-  out = out.replace(/\/\/([A-Za-z0-9._-]+)(?=[/?#]|$)/g, "/web/$1");
+  // P2-10: protocol-relative URLs with a port (//host:8080/path) were not
+  // rewritten — the browser then loaded them from the real host, outside
+  // the relay and without the shim. The port is part of the captured host.
+  out = out.replace(/\/\/([A-Za-z0-9._-]+(?::\d+)?)(?=[/?#]|$)/g, "/web/$1");
   return out;
 }
 
@@ -695,18 +822,48 @@ async function readCapped(
   return { buf, capped: false };
 }
 
-function genericBlocked(message: string, status = 400): Response {
-  return new Response(JSON.stringify({ success: false, message }), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+/** Friendly error page for top-level navigations (P2-4): an upstream
+ *  failure used to render as raw JSON inside the iframe, with no way to
+ *  retry. When the request looks like a browser navigation
+ *  (Accept: text/html) return a small HTML page with the message and a
+ *  retry button that reloads the relay URL; API/XHR callers still get
+ *  JSON so their parsing does not break. */
+export function errorResponse(
+  req: NextRequest,
+  message: string,
+  status: number,
+): Response {
+  const accept = req.headers.get("accept") || "";
+  if (!accept.includes("text/html")) {
+    return new Response(JSON.stringify({ success: false, message }), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  const safe = message
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return new Response(
+    `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Terjadi kesalahan</title><style>body{font:16px/1.6 system-ui,sans-serif;max-width:32em;margin:20vh auto;padding:0 1.5em;text-align:center;color:#202124}button{font:inherit;padding:.6em 1.4em;border:none;border-radius:999px;background:#1a73e8;color:#fff;cursor:pointer}</style></head><body><h1>Terjadi kesalahan</h1><p>${safe}</p><button type="button" onclick="location.reload()">Muat ulang</button></body></html>`,
+    { status, headers: { "content-type": "text/html; charset=utf-8" } },
+  );
 }
 
-function pijarBlocked(message: string, status = 502): Response {
-  return new Response(JSON.stringify({ success: false, message }), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+function genericBlocked(
+  req: NextRequest,
+  message: string,
+  status = 400,
+): Response {
+  return errorResponse(req, message, status);
+}
+
+function pijarBlocked(
+  req: NextRequest,
+  message: string,
+  status = 502,
+): Response {
+  return errorResponse(req, message, status);
 }
 
 /**
@@ -810,8 +967,12 @@ export async function proxyToGenericHost(
       redirect: "manual",
     });
   } catch (err) {
-    console.error(`[web-proxy] upstream fetch failed: ${upstreamUrl}`, err);
-    return genericBlocked("Situs tidak dapat dihubungi dari server aplikasi ini.", 502);
+    // P2-5: log hanya path, tanpa query — query string upstream bisa
+    // membawa token (mis. ?token= di URL aktivasi) dan log Vercel
+    // menyimpannya apa adanya.
+    const logPath = new URL(upstreamUrl).pathname;
+    console.error(`[web-proxy] upstream fetch failed: ${logPath}`, err);
+    return genericBlocked(req, "Situs tidak dapat dihubungi dari server aplikasi ini.", 502);
   }
 
   const contentType = upstream.headers.get("content-type") || "";
@@ -822,7 +983,7 @@ export async function proxyToGenericHost(
     } catch {
       /* ignore */
     }
-    return genericBlocked("Respons situs melebihi batas 10 MB.", 413);
+    return genericBlocked(req, "Respons situs melebihi batas 10 MB.", 413);
   }
   const isMap =
     pathSegments.length > 0 &&
@@ -841,6 +1002,9 @@ export async function proxyToGenericHost(
       lower === "x-frame-options" ||
       lower === "content-security-policy" ||
       lower === "content-security-policy-report-only" ||
+      lower === "permissions-policy" ||
+      lower === "cross-origin-opener-policy" ||
+      lower === "cross-origin-embedder-policy" ||
       lower === "content-length" ||
       lower === "content-encoding" ||
       lower === "set-cookie" ||
@@ -892,7 +1056,7 @@ export async function proxyToGenericHost(
         } catch {
           /* ignore */
         }
-        return genericBlocked("Situs mengarahkan ke host yang tidak diizinkan.");
+        return genericBlocked(req, "Situs mengarahkan ke host yang tidak diizinkan.");
       }
       resHeaders.set(
         "location",
@@ -920,9 +1084,32 @@ export async function proxyToGenericHost(
     }
   }
 
+  // No-body statuses (304 / 204 / 205): the Response constructor forbids
+  // ANY non-null body with these statuses — even an empty one. Upstream
+  // answers 304 on conditional revalidation (reloads, repeat loads), so
+  // falling through to readCapped + `new Response(buf, { status: 304 })`
+  // throws `TypeError: Response constructor: Invalid response status code
+  // 304` and Next.js answers 500 to the browser (proven 2 Des 2026, run 4:
+  // G2 + G8 failed exactly this way). Forward the 304 with a null body
+  // instead — the browser then uses its cached copy, which is what a 304
+  // means. ETag / Last-Modified / Cache-Control stay in resHeaders, so
+  // the cached copy remains usable. Same handling as proxyToUpstream.
+  if (
+    upstream.status === 304 ||
+    upstream.status === 204 ||
+    upstream.status === 205
+  ) {
+    try {
+      await upstream.body?.cancel();
+    } catch {
+      /* ignore */
+    }
+    return new Response(null, { status: upstream.status, headers: resHeaders });
+  }
+
   const { buf, capped } = await readCapped(upstream.body);
   if (capped) {
-    return genericBlocked("Respons situs melebihi batas 10 MB.", 413);
+    return genericBlocked(req, "Respons situs melebihi batas 10 MB.", 413);
   }
   if (!textual) {
     // Opaque body: pass the bytes through as upstream sent them — unless
@@ -1020,20 +1207,22 @@ export async function proxyToUpstream(
       redirect: "manual",
     });
   } catch (err) {
-    console.error(`[pijar-proxy] upstream fetch failed: ${upstreamUrl}`, err);
-    return new Response(
-      JSON.stringify({
-        success: false,
-        message: "Upstream Pijar tidak dapat dihubungi dari server aplikasi ini.",
-        upstream: upstreamUrl,
-      }),
-      { status: 502, headers: { "content-type": "application/json" } },
+    // P2-5: log hanya path, tanpa query (potensi token di query string).
+    // Responsnya juga tidak lagi menggemakan URL upstream lengkap.
+    const logPath = new URL(upstreamUrl).pathname;
+    console.error(`[pijar-proxy] upstream fetch failed: ${logPath}`, err);
+    return errorResponse(
+      req,
+      "Upstream Pijar tidak dapat dihubungi dari server aplikasi ini.",
+      502,
     );
   }
 
   const contentType = upstream.headers.get("content-type") || "";
+  // P2-5: log per-request hanya method + path + status — tanpa query.
+  const logPath = new URL(upstreamUrl).pathname;
   console.error(
-    `[pijar-proxy] ${req.method} ${upstreamUrl} -> ${upstream.status} fetch=${Date.now() - fetchStart}ms`,
+    `[pijar-proxy] ${req.method} ${logPath} -> ${upstream.status} fetch=${Date.now() - fetchStart}ms`,
   );
   // Source maps are served untouched: rewriting them could break their
   // mappings, and they are devtools-only (never executed by the page).
@@ -1056,6 +1245,9 @@ export async function proxyToUpstream(
       lower === "x-frame-options" ||
       lower === "content-security-policy" ||
       lower === "content-security-policy-report-only" ||
+      lower === "permissions-policy" ||
+      lower === "cross-origin-opener-policy" ||
+      lower === "cross-origin-embedder-policy" ||
       lower === "content-length" ||
       lower === "content-encoding" ||
       lower === "set-cookie" ||
@@ -1079,7 +1271,10 @@ export async function proxyToUpstream(
       ? upstream.headers.getSetCookie()
       : [];
   for (const cookie of setCookies) {
-    resHeaders.append("set-cookie", rewriteSetCookie(cookie));
+    // P2-16: normalisasi Path ke / — bila upstream suatu hari mengirim
+    // Set-Cookie dengan Path sempit (mis. /v1/auth), cookie tidak akan
+    // terkirim pada request relay lain dan sesi hilang diam-diam.
+    resHeaders.append("set-cookie", rewriteSetCookie(cookie, "/"));
   }
   // allowShortCache: unversioned Pijar assets (main.css, fonts, ...) get
   // a 1 h cache + stale-while-revalidate — never immutable. See R1.
@@ -1120,6 +1315,7 @@ export async function proxyToUpstream(
           /* ignore */
         }
         return pijarBlocked(
+          req,
           "Upstream Pijar mengarahkan ke host di luar pijarsekolah.id.",
           502,
         );
@@ -1155,7 +1351,7 @@ export async function proxyToUpstream(
     } catch {
       /* ignore */
     }
-    return pijarBlocked("Respons Pijar melebihi batas 10 MB.", 413);
+    return pijarBlocked(req, "Respons Pijar melebihi batas 10 MB.", 413);
   }
 
   if (!textual) {
@@ -1166,7 +1362,7 @@ export async function proxyToUpstream(
     if (upstreamEncoding) {
       const { buf: rawBuf, capped } = await readCapped(upstream.body);
       if (capped) {
-        return pijarBlocked("Respons Pijar melebihi batas 10 MB.", 413);
+        return pijarBlocked(req, "Respons Pijar melebihi batas 10 MB.", 413);
       }
       return new Response(decodeUpstreamBytes(rawBuf) as BodyInit, {
         status: upstream.status,
@@ -1190,7 +1386,7 @@ export async function proxyToUpstream(
 
   const { buf: rawBuf, capped } = await readCapped(upstream.body);
   if (capped) {
-    return pijarBlocked("Respons Pijar melebihi batas 10 MB.", 413);
+    return pijarBlocked(req, "Respons Pijar melebihi batas 10 MB.", 413);
   }
   let text = decodeUpstreamText(rawBuf);
   // ORDER MATTERS (P1-3): root-relative URLs are prefixed FIRST, while
