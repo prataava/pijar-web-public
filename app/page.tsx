@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const REAL_HOST = "siswa.pijarsekolah.id";
 const LOGIN_PATH = "/smaspergcikinijakarta/login";
@@ -21,6 +21,9 @@ type Tab = {
 };
 
 type Target = { kind: TabKind; host: string; path: string };
+
+const DESKTOP_WIDTH = 1280;
+const MOBILE_WIDTH = 390;
 
 let tabSeq = 0;
 function newTab(path: string, kind: TabKind = "pijar", host = ""): Tab {
@@ -99,6 +102,21 @@ function normalisePijarPath(raw: string): string {
   return s.split("#")[0] || "/";
 }
 
+/** Samakan dua path dengan toleransi encoding URL: `link=https://…` (mentah,
+ * dari postMessage pertama) dan `link=https%3A%2F%2F…` (ternormalisasi
+ * browser/proxy) adalah halaman yang sama. Tanpa ini, parent menulis
+ * tab.path bolak-balik mentah→encode→… dan setiap perubahan src me-reload
+ * iframe — persis race yang membuat tombol `#wopen` suite anti-detect
+ * terlepas dari DOM dan flaky 48/51. */
+function samePath(a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    return decodeURIComponent(a) === decodeURIComponent(b);
+  } catch {
+    return false;
+  }
+}
+
 /** What the address pill shows for a tab (no scheme, like a browser omnibox). */
 function displayAddress(tab: Tab): string {
   if (tab.kind === "web") return `${tab.host}${tab.path}`;
@@ -123,8 +141,57 @@ function titleFor(tab: Tab): string {
   const segs = tab.path.split("/").filter(Boolean);
   const last = segs.length > 0 ? segs[segs.length - 1] : "";
   if (!last) return "Pijar Sekolah";
-  const pretty = decodeURIComponent(last).replace(/[-_]+/g, " ").trim();
+  // P1-4: path bisa berisi % yang tidak valid (ketik /%ZZ, atau postMessage
+  // dari halaman dalam) — decodeURIComponent melempar URIError dan akan
+  // memutihkan seluruh aplikasi saat render. Fallback ke string mentah.
+  let pretty: string;
+  try {
+    pretty = decodeURIComponent(last);
+  } catch {
+    pretty = last;
+  }
+  pretty = pretty.replace(/[-_]+/g, " ").trim();
   return pretty.charAt(0).toUpperCase() + pretty.slice(1);
+}
+
+/** Persistensi tab (P1-6): daftar tab + tab aktif + mode desktop disimpan
+ * di sessionStorage parent dan dipulihkan saat mount, supaya reload halaman
+ * luar tidak menghapus semua tab (termasuk tab ujian). sessionStorage, bukan
+ * localStorage: state ini hanya hidup selama sesi tab browser. */
+const PERSIST_KEY = "pijar-web-public:tabs-v1";
+type PersistedState = { tabs: Tab[]; activeId: string; desktopMode: boolean };
+function readPersistedState(): PersistedState | null {
+  try {
+    const raw = window.sessionStorage.getItem(PERSIST_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as Partial<PersistedState>;
+    if (!Array.isArray(data.tabs) || data.tabs.length === 0) return null;
+    const tabs = data.tabs
+      .filter(
+        (t): t is Tab =>
+          !!t &&
+          typeof t.id === "string" &&
+          (t.kind === "pijar" || t.kind === "web") &&
+          typeof t.path === "string" &&
+          t.path.startsWith("/") &&
+          typeof t.host === "string" &&
+          typeof t.reloadKey === "number",
+      )
+      .slice(0, 20);
+    if (tabs.length === 0) return null;
+    const activeId =
+      typeof data.activeId === "string" &&
+      tabs.some((t) => t.id === data.activeId)
+        ? data.activeId
+        : tabs[0].id;
+    return {
+      tabs,
+      activeId,
+      desktopMode: typeof data.desktopMode === "boolean" ? data.desktopMode : true,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function IconHome() {
@@ -217,19 +284,134 @@ function iframeSrc(tab: Tab, desktop: boolean): string {
 }
 
 export default function Page() {
+  // P1-6: initializer SELALU default — restore tab tersimpan dilakukan di
+  // effect setelah mount (lihat di bawah). Membaca sessionStorage di
+  // initializer membuat render klien pertama berbeda dari SSR → React
+  // hydration error #418 dan seluruh pohon di-render ulang.
   const [tabs, setTabs] = useState<Tab[]>(() => [newTab(LOGIN_PATH)]);
   const [activeId, setActiveId] = useState<string>(() => tabs[0].id);
   const [desktopMode, setDesktopMode] = useState(true);
   const [chromeHidden, setChromeHidden] = useState(false);
+  /** Ukuran area konten (px) — dasar faktor scale mode desktop. */
+  const [viewportWidth, setViewportWidth] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number | null>(null);
+  /** P1-5: navigasi terakhir yang dipicu user per tab (address bar / Home).
+   * Pesan pijar-nav yang datang sesudahnya dengan path berbeda dan masih
+   * dalam 5 detik dianggap basi (dokumen lama yang belum mati) dan diabaikan,
+   * supaya tidak menimpa navigasi user — penyebab flaky 48/51 yang diduga.
+   * Guard terhapus saat pesan yang cocok tiba atau setelah 5 detik. */
+  const pendingNavRef = useRef<
+    Record<string, { kind: TabKind; host: string; path: string; at: number }>
+  >({});
   const [addrDraft, setAddrDraft] = useState(`${REAL_HOST}${LOGIN_PATH}`);
   const addrFocused = useRef(false);
   const addrInputRef = useRef<HTMLInputElement | null>(null);
   const iframeRefs = useRef<Record<string, HTMLIFrameElement | null>>({});
 
   const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0];
+
+  // P1-6: pulihkan tab tersimpan sekali setelah mount (di effect, bukan di
+  // initializer — lihat catatan di atas soal hidrasi). Dideklarasikan SEBELUM
+  // effect penyimpan supaya restore membaca state tersimpan yang utuh.
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    const saved = readPersistedState();
+    if (!saved) return;
+    setTabs(saved.tabs);
+    setActiveId(saved.activeId);
+    setDesktopMode(saved.desktopMode);
+  }, []);
+
+  // P1-6: simpan tab + tab aktif + mode desktop di setiap perubahan.
+  // Lewati run pertama (state masih default pra-restore) supaya tidak
+  // menimpa state tersimpan dengan default.
+  const saveSkippedRef = useRef(false);
+  useEffect(() => {
+    if (!saveSkippedRef.current) {
+      saveSkippedRef.current = true;
+      return;
+    }
+    try {
+      window.sessionStorage.setItem(
+        PERSIST_KEY,
+        JSON.stringify({ tabs, activeId, desktopMode }),
+      );
+    } catch {
+      // Storage penuh / mode privat — aplikasi tetap jalan tanpa persistensi.
+    }
+  }, [tabs, activeId, desktopMode]);
+
+  // Toast singkat (salin alamat, toggle mode desktop, ...).
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 1800);
+  }, []);
+
+  // Model scale mode desktop — sama seperti "Situs desktop" Chrome di HP:
+  // iframe di-layout selebar 1280px dan setinggi AREA TERLIHAT / scale, lalu
+  // diperkecil dengan transform agar pas satu lebar layar. Dokumen di dalam
+  // iframe yang lebih tinggi dari viewport layout-nya scroll SECARA INTERNAL
+  // (seperti Chrome asli) — jadi elemen position:fixed/sticky tetap menempel
+  // di area terlihat, bukan ikut tergulung bersama halaman. Tidak ada lagi
+  // pengukuran tinggi konten (v1 mengukur scrollHeight + MutationObserver +
+  // polling — rapuh dan merusak fixed UI).
+  // Lebar layout: minimal 1280px; saat Chrome UI di-hide DAN viewport lebih
+  // lebar dari 1280, layout mengikuti lebar viewport supaya iframe mengisi
+  // layar penuh (kontrak hide-chrome di layar desktop: 1920x1080).
+  const desktopLayoutWidth =
+    desktopMode && chromeHidden
+      ? Math.max(DESKTOP_WIDTH, viewportWidth)
+      : DESKTOP_WIDTH;
+  const desktopScale =
+    desktopMode && viewportWidth > 0
+      ? Math.min(1, viewportWidth / desktopLayoutWidth)
+      : 1;
+  // Tinggi layout iframe saat mode desktop (px, tak ter-scale): area terlihat
+  // dibagi scale — mis. 751px / 0,28125 = 2670px di HP 360px. Di layar
+  // >=1280px scale = 1 sehingga sama dengan tinggi area terlihat.
+  const desktopLayoutHeight =
+    desktopMode && viewportHeight > 0
+      ? Math.max(1, Math.round(viewportHeight / desktopScale))
+      : undefined;
+
+  // Ukur area konten untuk faktor scale + tinggi layout (termasuk rotasi/resize).
+  // Resize-poll fix (PERF-BASELINE.md R2/R3/R5/R7 + lubang resize-poll):
+  // ini HARUS useLayoutEffect, bukan useEffect. Dengan useEffect,
+  // desktopLayoutHeight masih `undefined` pada paint pertama (viewportHeight
+  // 0 sampai ResizeObserver pertama jalan) sehingga tinggi iframe paint
+  // pertama datang dari rantai CSS height:100% — di viewport kecil (mis.
+  // HP 360px) itu berarti innerHeight 751px, baru melonjak ke 2670px
+  // (area/scale) setelah pengukuran. Situs yang mem-poll ukuran viewport
+  // tiap detik (asesmen ketat v2: baseline saat Mulai, strike bila berubah
+  // >25% DAN >80px 2 tick berturut-turut) bisa menangkap baseline di
+  // tengah transisi itu. useLayoutEffect mengukur + setState SEBELUM paint
+  // pertama, jadi paint pertama sudah memakai tinggi layout yang benar dan
+  // innerHeight di dalam iframe deterministik sejak awal — tidak ada lagi
+  // jendela pra-settle yang bisa dijadikan baseline. (SSR: useLayoutEffect
+  // tidak jalan di server — hanya warning di dev; di production render
+  // pertama klien sudah terukur sebelum paint, dan state awal 0 tetap sama
+  // dengan SSR sehingga tidak ada hydration mismatch.)
+  // ResizeObserver tetap dipasang untuk rotasi/resize sesudahnya.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => {
+      setViewportWidth(el.clientWidth);
+      setViewportHeight(el.clientHeight);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Keep the address pill in sync with the active tab (unless the user is typing).
   useEffect(() => {
@@ -241,6 +423,10 @@ export default function Page() {
   // The bridge shim inside the iframe postMessages its path on every
   // History API navigation; match the message to its tab via event.source.
   // Pijar pages report a virtual Pijar path; generic pages report /web/<host>/...
+  // P1-5: pesan dari dokumen LAMA yang belum mati (tiba sesaat setelah
+  // navigasi address bar) diabaikan bila path-nya tidak cocok dengan yang
+  // diminta user dan masih dalam 5 detik — supaya navigasi tidak dibatalkan
+  // oleh pesan basi.
   useEffect(() => {
     function onMessage(e: MessageEvent) {
       const data = e.data as { type?: unknown; path?: unknown } | null;
@@ -248,28 +434,41 @@ export default function Page() {
       const rawPath = data.path;
       for (const [id, frame] of Object.entries(iframeRefs.current)) {
         if (frame && frame.contentWindow === e.source) {
+          // Normalisasi dulu: satu bentuk {kind, host, path} untuk guard + update.
+          let reported: { kind: TabKind; host: string; path: string };
           if (rawPath.startsWith(`${WEB_PREFIX}/`)) {
             const rest = rawPath.slice(WEB_PREFIX.length + 1);
             const slash = rest.indexOf("/");
             const host = slash === -1 ? rest : rest.slice(0, slash);
             const path = slash === -1 ? "/" : rest.slice(slash);
-            setTabs((prev) =>
-              prev.map((t) =>
-                t.id === id && (t.kind !== "web" || t.host !== host || t.path !== path)
-                  ? { ...t, kind: "web" as const, host, path }
-                  : t,
-              ),
-            );
+            reported = { kind: "web", host, path };
           } else {
-            const path = normalisePijarPath(rawPath);
-            setTabs((prev) =>
-              prev.map((t) =>
-                t.id === id && (t.kind !== "pijar" || t.path !== path)
-                  ? { ...t, kind: "pijar" as const, host: "", path }
-                  : t,
-              ),
-            );
+            reported = { kind: "pijar", host: "", path: normalisePijarPath(rawPath) };
           }
+          const pending = pendingNavRef.current[id];
+          if (pending) {
+            const matches =
+              pending.kind === reported.kind &&
+              pending.host === reported.host &&
+              samePath(pending.path, reported.path);
+            if (matches) {
+              delete pendingNavRef.current[id];
+            } else if (Date.now() - pending.at < 5000) {
+              break; // Pesan basi dari dokumen lama — abaikan.
+            } else {
+              delete pendingNavRef.current[id];
+            }
+          }
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === id &&
+              (t.kind !== reported.kind ||
+                t.host !== reported.host ||
+                !samePath(t.path, reported.path))
+                ? { ...t, ...reported }
+                : t,
+            ),
+          );
           break;
         }
       }
@@ -281,6 +480,9 @@ export default function Page() {
   const navigateActive = useCallback(
     (raw: string) => {
       const target = resolveAddress(raw);
+      // P1-5: tandai navigasi yang diminta user — pesan pijar-nav dari
+      // dokumen lama yang tidak cocok akan diabaikan selama 5 detik.
+      pendingNavRef.current[activeId] = { ...target, at: Date.now() };
       setTabs((prev) =>
         prev.map((t) =>
           t.id === activeId
@@ -386,13 +588,14 @@ export default function Page() {
       document.execCommand("copy");
       document.body.removeChild(ta);
     }
-    setCopied(true);
+    showToast("Alamat disalin");
     setMenuOpen(false);
-    window.setTimeout(() => setCopied(false), 1800);
-  }, [realUrl]);
+  }, [realUrl, showToast]);
 
   return (
-    <div className={chromeHidden ? "chrome chrome-hidden" : "chrome"}>
+    <div
+      className={`chrome${chromeHidden ? " chrome-hidden" : ""}${desktopMode ? " desktop-scaled" : ""}`}
+    >
       <div className="toolbar">
         <button
           className="icon-btn"
@@ -471,23 +674,48 @@ export default function Page() {
         </button>
       </div>
 
-      <div className="content-scroll">
+      <div className="content-scroll" ref={scrollRef}>
+        {/* Mode desktop: seluruh halaman 1280px diperkecil (transform scale)
+            agar pas satu lebar layar seperti "Situs desktop" Chrome di HP.
+            Stage tepat seukuran area terlihat (tak ada scroll luar); frame di
+            dalamnya setinggi area-terlihat/scale — dokumen yang lebih tinggi
+            scroll secara internal di dalam iframe. */}
         <div
-          className="content-frame"
-          style={{ width: desktopMode ? 1280 : 390, maxWidth: "100%" }}
+          className="scale-stage"
+          style={
+            desktopMode
+              ? {
+                  width: Math.round(desktopLayoutWidth * desktopScale) || undefined,
+                  height: viewportHeight || undefined,
+                }
+              : undefined
+          }
         >
-          {tabs.map((tab) => (
-            <iframe
-              key={`${tab.id}:${tab.reloadKey}`}
-              ref={(el) => {
-                iframeRefs.current[tab.id] = el;
-              }}
-              src={iframeSrc(tab, desktopMode)}
-              title={titleFor(tab)}
-              onLoad={(e) => notifyDesktopMode(e.currentTarget)}
-              style={{ display: tab.id === activeTab.id ? "block" : "none" }}
-            />
-          ))}
+          <div
+            className={`content-frame${desktopMode ? " content-frame-scaled" : ""}`}
+            style={{
+              width: desktopMode ? desktopLayoutWidth : MOBILE_WIDTH,
+              maxWidth: desktopMode ? "none" : "100%",
+              height: desktopLayoutHeight,
+              transform:
+                desktopMode && desktopScale < 1
+                  ? `scale(${desktopScale})`
+                  : undefined,
+            }}
+          >
+            {tabs.map((tab) => (
+              <iframe
+                key={`${tab.id}:${tab.reloadKey}`}
+                ref={(el) => {
+                  iframeRefs.current[tab.id] = el;
+                }}
+                src={iframeSrc(tab, desktopMode)}
+                title={titleFor(tab)}
+                onLoad={(e) => notifyDesktopMode(e.currentTarget)}
+                style={{ display: tab.id === activeTab.id ? "block" : "none" }}
+              />
+            ))}
+          </div>
         </div>
       </div>
 
@@ -556,13 +784,24 @@ export default function Page() {
             <button
               className="menu-item"
               type="button"
+              aria-pressed={desktopMode}
+              data-testid="desktop-mode-toggle"
               onClick={() => {
-                setDesktopMode((v) => !v);
+                // P1-7: menu tetap menutup (ala Chrome), tapi status toggle
+                // langsung terlihat lewat toast + badge DESKTOP persisten.
+                const next = !desktopMode;
+                setDesktopMode(next);
+                showToast(next ? "Mode desktop aktif" : "Mode desktop nonaktif");
                 setMenuOpen(false);
               }}
             >
               <IconDesktop /> Situs desktop
-              {desktopMode && <span className="check">✓</span>}
+              <span
+                className={`menu-check${desktopMode ? " checked" : ""}`}
+                aria-hidden="true"
+              >
+                {desktopMode ? "✓" : ""}
+              </span>
             </button>
             <div className="menu-sep" />
             <button className="menu-item" type="button" onClick={copyAddress}>
@@ -596,7 +835,7 @@ export default function Page() {
         </div>
       )}
 
-      {copied && <div className="copied-toast">Alamat disalin</div>}
+      {toast && <div className="copied-toast">{toast}</div>}
 
       {chromeHidden && (
         <button

@@ -1,7 +1,7 @@
 import type { NextRequest } from "next/server";
 import { gunzipSync, inflateSync } from "node:zlib";
 import { ProxyAgent, fetch as undiciFetch } from "undici";
-import { BRIDGE_SHIM } from "./bridge-shim";
+import { BRIDGE_SHIM_MIN_HASH } from "./bridge-shim.min";
 
 /**
  * Upstream fetch that honours the sandbox egress proxy.
@@ -63,8 +63,32 @@ async function upstreamFetch(
  *   SameSite=Lax when none is present. Handles multiple Set-Cookie headers.
  * - Rewrites absolute https://*.pijarsekolah.id URLs inside textual responses
  *   (JS / JSON / HTML / text) to the matching /pijar/* relay, so code that
- *   builds URLs outside fetch/XHR still stays same-origin.
- * - Injects the bridge shim as the FIRST <script> in <head> of HTML pages.
+ *   builds URLs outside fetch/XHR still stays same-origin. Root-relative
+ *   URLs are prefixed FIRST (before the absolute-URL rewrite), so an
+ *   absolute siswa URL never gets re-prefixed with a non-portal relay.
+ * - Injects the bridge shim as an external <script src="/shim.js?v=<hash>">
+ *   as the FIRST script in <head> of HTML pages (R2): a plain <script src>
+ *   without defer/async is parser-blocking and executes in document order,
+ *   so the shim still runs before the deferred SPA bundle — the shim is no
+ *   longer inlined (~57 KB) into every proxied page. The hash versions the
+ *   URL because the route serves it immutable (see app/shim.js/route.ts).
+ *   On the Pijar portal shell, <link rel="preload"> tags for the SPA's
+ *   boot chunks + 1916.css are injected ahead of the shim (R5): the chunks
+ *   used to start downloading only after the main bundle finished, ~1.8 s
+ *   into the load; preloading lets them arrive in parallel with it.
+ *   Preloads are version-pinned to the observed bundle (main.1.23.3.js)
+ *   and silently skipped for any other version.
+ *   Strips <meta http-equiv="Content-Security-Policy"> from proxied HTML
+ *   first, so a meta CSP can never silently refuse the injected shim.
+ * - Upstream redirects are NOT followed server-side: a 3xx whose Location
+ *   stays inside *.pijarsekolah.id is handed back to the browser with the
+ *   Location rewritten to the relay; anything else is refused (502).
+ * - Responses are capped at 10 MB (same as the generic relay); bodies
+ *   without a Content-Length stream through a capped wrapper.
+ * - Unversioned but stable Pijar assets (main.css, 1916.css, firebase.js,
+ *   fonts) get Cache-Control: max-age=3600 + stale-while-revalidate —
+ *   never immutable. /s.js (portal) always 404s upstream, so it is
+ *   answered 404 directly without an upstream fetch.
  * - Sends `Accept-Encoding: gzip` upstream so the server-to-upstream leg is
  *   compressed, then decodes textual bodies (by sniffing gzip/zlib magic
  *   bytes, so it works whether or not the fetch layer already decompressed)
@@ -126,6 +150,18 @@ const HOP_HEADERS = new Set([
   "trailer",
   "transfer-encoding",
   "upgrade",
+]);
+
+/** Headers stripped ONLY on the generic relay (proxyToGenericHost): the
+ *  hop-by-hop set plus anything carrying this app's credentials. The
+ *  browser sends the app-origin cookies (incl. the Pijar session refresh
+ *  token ps_rf/ps_exprf, Path=/) on EVERY /web/<host>/… request — forwarding
+ *  them would hand the Pijar session to any site the user opens. The Pijar
+ *  relay (proxyToUpstream) is unaffected: it must keep forwarding cookies. */
+const GENERIC_STRIP_HEADERS = new Set([
+  ...HOP_HEADERS,
+  "cookie",
+  "authorization",
 ]);
 
 /** Relay prefix for an upstream Pijar host ("" = the virtual portal path).
@@ -270,21 +306,57 @@ function stripJSIntegrity(js: string): string {
   return out;
 }
 
-function rewriteSetCookie(value: string): string {
+/**
+ * Strip <meta http-equiv="Content-Security-Policy"> (and the report-only
+ * variant) from proxied HTML. The CSP *header* is already stripped, but a
+ * meta CSP in the body would still apply — and a page whose meta CSP lacks
+ * 'unsafe-inline' would silently refuse the injected bridge shim, killing
+ * every stay-put/anti-detect protection without any visible error.
+ * Applied to HTML only, before the shim is injected.
+ */
+function stripMetaCSP(html: string): string {
+  return html.replace(
+    /<meta\b[^>]*?http-equiv\s*=\s*(["']?)content-security-policy(-report-only)?\1[^>]*>/gi,
+    "",
+  );
+}
+
+/**
+ * Rewrite one upstream Set-Cookie for this app's origin: drop any Domain
+ * attribute (so the cookie binds here as first-party), force SameSite=Lax
+ * when none is present. With `pathOverride` the cookie's Path is replaced
+ * (used by the generic relay to confine a foreign site's cookies under
+ * /web/<host>, so they can never be sent to /pijar/* or overwrite the
+ * Pijar session cookies); without it the upstream Path is kept (Pijar). */
+function rewriteSetCookie(value: string, pathOverride?: string): string {
   const parts = value
     .split(";")
     .map((p) => p.trim())
     .filter(Boolean)
     .filter((p) => !/^domain=/i.test(p));
+  if (pathOverride !== undefined) {
+    const scoped = parts.filter((p) => !/^path=/i.test(p));
+    scoped.push(`Path=${pathOverride}`);
+    parts.length = 0;
+    parts.push(...scoped);
+  }
   const hasSameSite = parts.some((p) => /^samesite=/i.test(p));
   if (!hasSameSite) parts.push("SameSite=Lax");
   return parts.join("; ");
 }
 
+/** True when a hostname belongs to Pijar (apex or any subdomain). Used to
+ *  validate redirect targets: the Pijar relay must never follow — or hand
+ *  the browser — a redirect to a host outside *.pijarsekolah.id. */
+function isPijarHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "pijarsekolah.id" || h.endsWith(".pijarsekolah.id");
+}
+
 function rewriteLocation(location: string, upstreamOrigin: string): string {
   try {
     const url = new URL(location, upstreamOrigin);
-    if (!/\.pijarsekolah\.id$/.test(url.hostname) && url.hostname !== "pijarsekolah.id") {
+    if (!isPijarHost(url.hostname)) {
       return location;
     }
     const tail = url.pathname + url.search + url.hash;
@@ -299,6 +371,57 @@ function rewriteLocation(location: string, upstreamOrigin: string): string {
   } catch {
     return location;
   }
+}
+
+/**
+ * External shim tag (R2): the minified shim is served from our own origin
+ * at /shim.js (see app/shim.js/route.ts) with an immutable cache, and
+ * versioned by the content hash so a shim change is never hidden behind
+ * that cache. A plain <script src> without defer/async in <head> still
+ * executes before any deferred bundle script — the anti-detect ordering
+ * (shim first) is unchanged, while the proxied HTML shrinks from ~58 KB
+ * back to roughly its upstream size (~600 B for the login shell).
+ */
+const SHIM_TAG = `<script src="/shim.js?v=${BRIDGE_SHIM_MIN_HASH}"></script>`;
+
+/**
+ * Boot preloads for the Pijar portal SPA (R5, PERF-BASELINE.md).
+ *
+ * Measured (1 Dec 2026, staging): the main bundle starts ~1.8 s into the
+ * load and all 7 dynamic chunks + 1916.css only start downloading AFTER
+ * it finishes downloading and executes (chunk startTime ≈ bundle end),
+ * adding ~0.9–1.1 s to the boot gap before the login input appears. The
+ * chunk URLs are root-relative (/<id>.<version>.js) on this origin, so a
+ * <link rel="preload"> in the shell HTML lets the browser fetch them in
+ * parallel with the bundle — same URLs the SPA will request, so the
+ * preloaded responses are reused from the memory cache.
+ *
+ * Version-pinned: only injected when the shell references the observed
+ * bundle (main.1.23.3.js). If Pijar ships a new version (different chunk
+ * ids), no preloads are injected — the page simply boots the old way.
+ * main.css is NOT preloaded: the shell already carries a parser-discovered
+ * <link rel="stylesheet"> for it, so preloading would add nothing.
+ * firebase.js is likewise already a parser-discovered <script defer>.
+ */
+const PIJAR_BOOT_VERSION = "1.23.3";
+const PIJAR_BOOT_CHUNKS = [
+  "4293",
+  "1916",
+  "9620",
+  "9460",
+  "9380",
+  "4692",
+  "4861",
+];
+
+function pijarBootPreloads(html: string): string {
+  if (!html.includes(`main.${PIJAR_BOOT_VERSION}.js`)) return "";
+  let tags = "";
+  for (const id of PIJAR_BOOT_CHUNKS) {
+    tags += `<link rel="preload" as="script" href="/${id}.${PIJAR_BOOT_VERSION}.js">`;
+  }
+  tags += `<link rel="preload" as="style" href="/1916.css">`;
+  return tags;
 }
 
 function isTextual(contentType: string): boolean {
@@ -369,18 +492,113 @@ function applyStaticCache(
   pathSegments: string[],
   contentType: string,
   hasSetCookie: boolean,
+  allowShortCache = false,
 ): void {
   if (isImmutableAsset(req, upstream, pathSegments, contentType, hasSetCookie)) {
     resHeaders.set(
       "cache-control",
       "public, max-age=31536000, immutable",
     );
+    return;
   }
+  if (
+    allowShortCache &&
+    isShortCacheAsset(req, upstream, pathSegments, contentType, hasSetCookie)
+  ) {
+    resHeaders.set(
+      "cache-control",
+      "public, max-age=3600, stale-while-revalidate=86400",
+    );
+  }
+}
+
+/** Unversioned but stable-per-release Pijar assets: main.css, 1916.css,
+ *  firebase.js and font files. Their content only changes when Pijar
+ *  ships a new release, so a short 1 h cache + stale-while-revalidate is
+ *  safe — but never `immutable`: the filename does not change when the
+ *  content does. Pijar relay only: a generic site's unversioned files may
+ *  change at any time. ETag/Last-Modified from upstream keep flowing
+ *  through, so revalidation can still answer 304. */
+const SHORT_CACHE_NAMES = /^(?:main\.css|1916\.css|firebase\.js)$/i;
+const SHORT_CACHE_EXT = /\.(?:woff2?|ttf|otf)$/i;
+
+function isShortCacheAsset(
+  req: NextRequest,
+  upstream: Response,
+  pathSegments: string[],
+  contentType: string,
+  hasSetCookie: boolean,
+): boolean {
+  if (req.method !== "GET" || upstream.status !== 200 || hasSetCookie) {
+    return false;
+  }
+  if (contentType.includes("text/html") || contentType.includes("json")) {
+    return false;
+  }
+  const last = pathSegments[pathSegments.length - 1] ?? "";
+  return SHORT_CACHE_NAMES.test(last) || SHORT_CACHE_EXT.test(last);
 }
 
 /* ---------------- Generic "any link" relay (/web/<host>/...) ---------------- */
 
 const MAX_GENERIC_BYTES = 10 * 1024 * 1024;
+
+/** Same 10 MB response cap as the generic relay, applied to the Pijar
+ *  relay too (it previously buffered without any limit). */
+const MAX_PIJAR_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Parse a hostname that looks like a numeric IPv4 address in any of the
+ * forms inet_aton() (and browsers / getaddrinfo) accept, and return its
+ * four octets — or null when the name is not numeric-IP-like at all (an
+ * ordinary DNS name). Returns "invalid" when the name LOOKS numeric but
+ * does not parse as a valid IPv4: it is an IP in disguise, not a hostname,
+ * and must be rejected rather than passed on to DNS.
+ *
+ * Forms covered (all resolve to 127.0.0.1 and must be rejected):
+ *   0177.0.0.1   (octal octet), 127.1 (short form), 2130706433 (single
+ *   32-bit decimal), 0x7f000001 / 0x7f.0.0.1 (hex). A leading-0 octet
+ *   containing 8/9 ("08.0.0.1") is malformed, not decimal — rejected too.
+ */
+function numericIPv4Octets(name: string): number[] | "invalid" | null {
+  const labels = name.split(".");
+  const isNumericLabel = (s: string) =>
+    /^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(s);
+  if (!labels.every(isNumericLabel)) return null;
+  if (labels.length > 4) return "invalid";
+  const values: number[] = [];
+  for (const label of labels) {
+    let v: number;
+    if (/^0[xX]/.test(label)) {
+      v = parseInt(label.slice(2), 16);
+    } else if (label.length > 1 && label.startsWith("0")) {
+      if (/[89]/.test(label)) return "invalid";
+      v = parseInt(label, 8);
+    } else {
+      v = parseInt(label, 10);
+    }
+    if (!Number.isSafeInteger(v) || v < 0) return "invalid";
+    values.push(v);
+  }
+  // inet_aton semantics: every part but the last must fit in one octet;
+  // the last part fills the remaining bytes (up to 256^(5-n) - 1).
+  const n = values.length;
+  for (let i = 0; i < n - 1; i++) {
+    if ((values[i] ?? 0) > 255) return "invalid";
+  }
+  if ((values[n - 1] ?? 0) > Math.pow(256, 5 - n) - 1) return "invalid";
+  let total = 0;
+  for (let i = 0; i < n - 1; i++) {
+    total += (values[i] ?? 0) * Math.pow(256, 3 - i);
+  }
+  total += values[n - 1] ?? 0;
+  return [
+    (total >>> 24) & 255,
+    (total >>> 16) & 255,
+    (total >>> 8) & 255,
+    total & 255,
+  ];
+}
 
 /** Hosts the generic relay refuses: localhost, private/loopback/link-local
  *  IPs (incl. cloud metadata 169.254.169.254), the app's own host (self-loop),
@@ -398,6 +616,8 @@ export function isAllowedGenericHost(host: string, selfHost: string | null): boo
   if (selfHost && name === selfHost.toLowerCase().split(":")[0]) return false;
   if (
     name === "localhost" ||
+    name === "localhost.localdomain" ||
+    name === "ip6-localhost" ||
     name.endsWith(".localhost") ||
     name.endsWith(".local") ||
     name.endsWith(".internal") ||
@@ -408,15 +628,22 @@ export function isAllowedGenericHost(host: string, selfHost: string | null): boo
   ) {
     return false;
   }
-  const v4 = name.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (v4) {
-    const o = v4.slice(1).map(Number);
-    if (o.some((n) => Number.isNaN(n) || n > 255)) return false;
+  // Numeric IPv4 in ANY spelling (decimal / octal / hex / short form /
+  // single integer): normalise to octets first, then judge the octets.
+  // Anything that looks numeric but does not parse is rejected outright.
+  const numeric = numericIPv4Octets(name);
+  if (numeric === "invalid") return false;
+  if (numeric) {
+    const o = numeric;
     if (o[0] === 0 || o[0] === 10 || o[0] === 127) return false;
     if (o[0] === 169 && o[1] === 254) return false;
-    if (o[0] === 172 && o[1] !== undefined && o[1] >= 16 && o[1] <= 31) return false;
+    if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return false;
     if (o[0] === 192 && o[1] === 168) return false;
-    if (o[0] !== undefined && o[0] >= 224) return false;
+    if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return false;
+    if (o[0] === 192 && o[1] === 0 && (o[2] === 0 || o[2] === 2)) return false;
+    if (o[0] === 198 && o[1] === 51 && o[2] === 100) return false;
+    if (o[0] === 203 && o[1] === 0 && o[2] === 113) return false;
+    if (o[0] >= 224) return false;
     return true;
   }
   // IPv6 literals (contain ":") are rejected.
@@ -475,12 +702,68 @@ function genericBlocked(message: string, status = 400): Response {
   });
 }
 
+function pijarBlocked(message: string, status = 502): Response {
+  return new Response(JSON.stringify({ success: false, message }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/**
+ * Wrap an upstream body stream so it can still be passed through without
+ * buffering, but aborts (with an error) once more than `maxBytes` have
+ * flowed. Used for non-textual Pijar responses whose Content-Length is
+ * unknown: without this, a huge upstream body would stream unbounded.
+ */
+function capReadableStream(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): ReadableStream<Uint8Array> | null {
+  if (!body) return null;
+  const reader = body.getReader();
+  let total = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* ignore */
+          }
+          controller.error(
+            new Error(`Response exceeds ${maxBytes} bytes`),
+          );
+          return;
+        }
+        controller.enqueue(value);
+      }
+    },
+    async cancel() {
+      try {
+        await reader.cancel();
+      } catch {
+        /* ignore */
+      }
+    },
+  });
+}
+
 /**
  * Generic reverse proxy for arbitrary public sites, used by the /web/<host>/...
- * route. Same framing/cookie treatment as the Pijar relay, but the target is
- * any allowed public host: http input is upgraded to https, absolute URLs in
- * textual bodies are rewritten to /web/<host> form, redirects are followed
- * only through the relay (each hop re-validated), and the bridge shim is
+ * route. Unlike the Pijar relay it NEVER forwards this app's credentials:
+ * Cookie and Authorization are stripped from the request, and upstream
+ * Set-Cookie is confined to Path=/web/<host> so foreign cookies can never
+ * reach /pijar/* or overwrite the Pijar session. The target is any allowed
+ * public host: http input is upgraded to https, absolute URLs in textual
+ * bodies are rewritten to /web/<host> form, redirects are followed only
+ * through the relay (each hop re-validated), and the bridge shim is
  * injected into HTML (it runs in generic mode there). Responses are capped
  * at 10 MB.
  */
@@ -499,7 +782,11 @@ export async function proxyToGenericHost(
 
   const headers = new Headers();
   req.headers.forEach((value, key) => {
-    if (!HOP_HEADERS.has(key.toLowerCase())) headers.set(key, value);
+    // GENERIC_STRIP_HEADERS (not just HOP_HEADERS): Cookie and
+    // Authorization are stripped here — the browser sends this app's
+    // cookies (incl. the Pijar session) on every /web/<host>/… request,
+    // and they must never reach an arbitrary foreign host.
+    if (!GENERIC_STRIP_HEADERS.has(key.toLowerCase())) headers.set(key, value);
   });
   headers.set("Accept-Encoding", "gzip");
   headers.set("Origin", `https://${host}`);
@@ -573,7 +860,10 @@ export async function proxyToGenericHost(
       ? upstream.headers.getSetCookie()
       : [];
   for (const cookie of setCookies) {
-    resHeaders.append("set-cookie", rewriteSetCookie(cookie));
+    // Confine the foreign site's cookies under /web/<host>: they keep
+    // working inside this host's relay, but can never be sent to /pijar/*
+    // or overwrite the Pijar session cookies (same name, Path=/).
+    resHeaders.append("set-cookie", rewriteSetCookie(cookie, `/web/${host}`));
   }
   applyStaticCache(
     req,
@@ -657,14 +947,17 @@ export async function proxyToGenericHost(
   }
   if (contentType.includes("text/html")) {
     text = stripIntegrityAttrs(text);
+    text = stripMetaCSP(text);
     text = stripJSIntegrity(text);
-    const shimTag = `<script>${BRIDGE_SHIM}</script>`;
+    // R2: external shim (same-origin <script src>, parser-blocking, still
+    // the first script in <head>). No preloads here: chunk names are
+    // Pijar-specific and this relay serves arbitrary foreign sites.
     if (/<head[^>]*>/i.test(text)) {
-      text = text.replace(/<head[^>]*>/i, (m) => `${m}${shimTag}`);
+      text = text.replace(/<head[^>]*>/i, (m) => `${m}${SHIM_TAG}`);
     } else if (/<html[^>]*>/i.test(text)) {
-      text = text.replace(/<html[^>]*>/i, (m) => `${m}<head>${shimTag}</head>`);
+      text = text.replace(/<html[^>]*>/i, (m) => `${m}<head>${SHIM_TAG}</head>`);
     } else {
-      text = `${shimTag}${text}`;
+      text = `${SHIM_TAG}${text}`;
     }
   }
   return new Response(text, { status: upstream.status, headers: resHeaders });
@@ -688,6 +981,13 @@ export async function proxyToUpstream(
   const search = qs ? `?${qs}` : "";
   const upstreamUrl = `${upstreamOrigin}/${path}${search}`;
 
+  // R4: /s.js on the portal 404s on every login load (observed: upstream
+  // answers 404 with a ~34 KB body that then gets the shim injected).
+  // Answer the 404 directly — no upstream round-trip, no shimmed body.
+  if (path === "s.js" && upstreamOrigin === `https://${PORTAL_HOST}`) {
+    return new Response(null, { status: 404 });
+  }
+
   // Forward headers, minus hop-by-hop ones; ask upstream for gzip (we
   // decode textual bodies to rewrite them, then return them plain — the
   // hosting edge compresses to the browser).
@@ -708,11 +1008,16 @@ export async function proxyToUpstream(
   let upstream: Response;
   const fetchStart = Date.now();
   try {
+    // redirect: "manual" on purpose, same as the generic relay: an
+    // upstream redirect to a host outside *.pijarsekolah.id must never be
+    // followed blindly server-side (its content would be served under this
+    // app's origin, shim included). 3xx responses are validated and handed
+    // back to the browser below instead.
     upstream = await upstreamFetch(upstreamUrl, {
       method: req.method,
       headers,
       body,
-      redirect: "follow",
+      redirect: "manual",
     });
   } catch (err) {
     console.error(`[pijar-proxy] upstream fetch failed: ${upstreamUrl}`, err);
@@ -776,6 +1081,8 @@ export async function proxyToUpstream(
   for (const cookie of setCookies) {
     resHeaders.append("set-cookie", rewriteSetCookie(cookie));
   }
+  // allowShortCache: unversioned Pijar assets (main.css, fonts, ...) get
+  // a 1 h cache + stale-while-revalidate — never immutable. See R1.
   applyStaticCache(
     req,
     resHeaders,
@@ -783,7 +1090,49 @@ export async function proxyToUpstream(
     pathSegments,
     contentType,
     setCookies.length > 0,
+    true,
   );
+
+  // Redirects are NOT followed server-side (redirect: "manual" above).
+  // A 3xx whose Location stays inside *.pijarsekolah.id is handed back to
+  // the browser with its Location rewritten to the matching relay (the
+  // browser then re-requests through the relay, shim intact). A redirect
+  // to any other host — or an unparseable/non-http(s) target — is refused:
+  // serving foreign content under this app's origin, shim included, is
+  // exactly what the manual-redirect policy exists to prevent.
+  if (upstream.status >= 300 && upstream.status < 400) {
+    const loc = upstream.headers.get("location");
+    if (loc) {
+      let target: URL | null = null;
+      try {
+        target = new URL(loc, upstreamOrigin);
+      } catch {
+        target = null;
+      }
+      if (
+        !target ||
+        (target.protocol !== "http:" && target.protocol !== "https:") ||
+        !isPijarHost(target.hostname)
+      ) {
+        try {
+          await upstream.body?.cancel();
+        } catch {
+          /* ignore */
+        }
+        return pijarBlocked(
+          "Upstream Pijar mengarahkan ke host di luar pijarsekolah.id.",
+          502,
+        );
+      }
+      // resHeaders already carries the rewritten Location (above).
+    }
+    try {
+      await upstream.body?.cancel();
+    } catch {
+      /* ignore */
+    }
+    return new Response(null, { status: upstream.status, headers: resHeaders });
+  }
 
   // No-body statuses pass through with headers only (a 304 keeps its ETag
   // so the browser can use its cached copy).
@@ -796,49 +1145,82 @@ export async function proxyToUpstream(
     return new Response(null, { status: upstream.status, headers: resHeaders });
   }
 
+  // Response cap (same 10 MB as the generic relay): refuse anything
+  // larger before buffering it. Content-Length is checked first; bodies
+  // without one are capped while reading/streaming below.
+  const contentLength = Number(upstream.headers.get("content-length") || "0");
+  if (contentLength > MAX_PIJAR_BYTES) {
+    try {
+      await upstream.body?.cancel();
+    } catch {
+      /* ignore */
+    }
+    return pijarBlocked("Respons Pijar melebihi batas 10 MB.", 413);
+  }
+
   if (!textual) {
     // Binary / opaque body: stream straight through — unless upstream
     // compressed it, in which case buffer + decompress first (Next.js
     // strips Content-Encoding from route-handler responses, so forwarding
     // gzipped bytes without the header would arrive corrupt).
     if (upstreamEncoding) {
-      const rawBuf = new Uint8Array(await upstream.arrayBuffer());
+      const { buf: rawBuf, capped } = await readCapped(upstream.body);
+      if (capped) {
+        return pijarBlocked("Respons Pijar melebihi batas 10 MB.", 413);
+      }
       return new Response(decodeUpstreamBytes(rawBuf) as BodyInit, {
         status: upstream.status,
         headers: resHeaders,
       });
     }
-    return new Response(upstream.body, {
-      status: upstream.status,
-      headers: resHeaders,
-    });
+    // No Content-Length header: the size is unknown, so stream through a
+    // capped wrapper instead of unbounded. When Content-Length is present
+    // it was already checked against the cap above.
+    const hasLength = upstream.headers.has("content-length");
+    return new Response(
+      hasLength
+        ? upstream.body
+        : capReadableStream(upstream.body, MAX_PIJAR_BYTES),
+      {
+        status: upstream.status,
+        headers: resHeaders,
+      },
+    );
   }
 
-  const rawBuf = new Uint8Array(await upstream.arrayBuffer());
+  const { buf: rawBuf, capped } = await readCapped(upstream.body);
+  if (capped) {
+    return pijarBlocked("Respons Pijar melebihi batas 10 MB.", 413);
+  }
   let text = decodeUpstreamText(rawBuf);
-  text = rewriteTextUrls(text);
-  // Root-relative URLs: the exam shell (and any other non-portal host)
-  // serves its bundle/CSS/fonts as /main....js, /....woff2 and
-  // <base href="/">. Without this they resolve to the proxy root and
-  // middleware sends them to the portal (404). Portal pages have prefix ""
-  // and are untouched — middleware already maps the proxy root to the portal.
+  // ORDER MATTERS (P1-3): root-relative URLs are prefixed FIRST, while
+  // absolute Pijar URLs are still absolute — then rewriteTextUrls turns
+  // absolute https://siswa.pijarsekolah.id/foo into the portal path /foo.
+  // The old order did it backwards: /foo was then re-prefixed to
+  // /pijar-api/exam/foo on exam pages, and upstream answered 404.
   text = rewriteRootRelativeUrls(
     text,
     relayPrefixForHost(new URL(upstreamOrigin).hostname),
   );
+  text = rewriteTextUrls(text);
   if (contentType.includes("javascript")) {
     text = stripJSIntegrity(text);
   }
   if (contentType.includes("text/html")) {
     text = stripIntegrityAttrs(text);
+    text = stripMetaCSP(text);
     text = stripJSIntegrity(text);
-    const shimTag = `<script>${BRIDGE_SHIM}</script>`;
+    // R2 + R5: boot preloads FIRST (so the browser discovers them before
+    // the parser-blocking shim script fetch), then the external shim tag.
+    // Preloads only exist on the portal shell (version-pinned inside
+    // pijarBootPreloads); everywhere else this is just the shim tag.
+    const headExtra = pijarBootPreloads(text) + SHIM_TAG;
     if (/<head[^>]*>/i.test(text)) {
-      text = text.replace(/<head[^>]*>/i, (m) => `${m}${shimTag}`);
+      text = text.replace(/<head[^>]*>/i, (m) => `${m}${headExtra}`);
     } else if (/<html[^>]*>/i.test(text)) {
-      text = text.replace(/<html[^>]*>/i, (m) => `${m}<head>${shimTag}</head>`);
+      text = text.replace(/<html[^>]*>/i, (m) => `${m}<head>${headExtra}</head>`);
     } else {
-      text = `${shimTag}${text}`;
+      text = `${headExtra}${text}`;
     }
   }
   return new Response(text, { status: upstream.status, headers: resHeaders });

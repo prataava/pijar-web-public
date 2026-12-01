@@ -68,7 +68,13 @@ body {
 .chrome-hidden .content-scroll {
   overflow: hidden;
 }
-.chrome-hidden .content-frame {
+/* Mode desktop ter-scale: stage tepat seukuran area terlihat, jadi tidak ada
+   scroll luar sama sekali (scroll terjadi internal di dalam iframe) — sembunyikan
+   overflow agar pembulatan 1px tidak memunculkan scrollbar. */
+.desktop-scaled .content-scroll {
+  overflow: hidden;
+}
+.chrome-hidden .content-frame:not(.content-frame-scaled) {
   /* !important beats the inline width (1280 / 390) set by React. */
   width: 100% !important;
   max-width: 100% !important;
@@ -230,6 +236,30 @@ body {
   -webkit-overflow-scrolling: touch;
 }
 
+/* ---------- Desktop scale: halaman 1280px diperkecil pas lebar layar ----------
+   .scale-stage tepat seukuran area terlihat; frame di dalamnya berukuran
+   1280 x (tinggi area / scale) dan di-scale dari kiri atas. Dokumen yang
+   lebih tinggi dari viewport layout iframe scroll secara internal di dalam
+   iframe (model Chrome) — fixed/sticky tetap menempel di area terlihat.
+   Tanpa scale (mobile), stage berperilaku seperti frame biasa: isi tinggi
+   area konten. */
+.scale-stage {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  /* Tanpa ini, stage mengikuti lebar konten (390px mobile) dan meluber
+     dari viewport 360px — stage harus terjepit selebar area konten. */
+  max-width: 100%;
+  overflow: hidden;
+}
+.content-frame-scaled {
+  transform-origin: top left;
+  /* Lebar sudah tetap 1280px via inline style; jangan transisikan width. */
+  transition: none;
+}
+
 .content-frame {
   flex: 0 0 auto;
   display: flex;
@@ -388,10 +418,26 @@ body {
   color: #9aa0a6;
   flex: 0 0 auto;
 }
-.menu-item .check {
+/* Kotak centang "Situs desktop" ala Chrome: biru terisi saat aktif, kotak
+   kosong saat mati — status selalu terlihat, bukan hanya saat aktif. */
+.menu-check {
   margin-left: auto;
-  color: #8ab4f8;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  border: 2px solid #9aa0a6;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
   font-weight: 700;
+  line-height: 1;
+  color: #202124;
+}
+.menu-check.checked {
+  background: #8ab4f8;
+  border-color: #8ab4f8;
 }
 .menu-sep {
   height: 1px;
@@ -443,7 +489,11 @@ body {
     font-size: 16px;
   }
   .desktop-badge {
-    display: none;
+    /* P1-7: status mode desktop HARUS terlihat di HP — badge tidak lagi
+       di-hide di <=480px, hanya dibuat lebih ringkas supaya muat di pill. */
+    font-size: 9px;
+    padding: 1px 4px;
+    letter-spacing: 0.03em;
   }
   .chrome-fab {
     right: 12px;

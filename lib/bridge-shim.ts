@@ -51,8 +51,99 @@
  *    and spoofs screen.availWidth/availHeight + outerWidth/outerHeight to
  *    the iframe's inner size so the mount-time split-screen hook cannot
  *    fire while the iframe is fullscreen. Element-level focus (inputs,
- *    clicks) and document-level keydown are deliberately NOT blocked:
- *    blocking them would break typing and the SPA's own keyboard handling.
+ *    clicks) keeps working (login inputs, form fields).
+ *    Fake-all hardening (Dec 2026, strict-assessment site): also drops
+ *    fullscreenchange/fullscreenerror listeners (any target, standard +
+ *    webkit/moz) and spoofs fullscreenElement/fullscreenEnabled so the
+ *    page always reads "still fullscreen" once fullscreen was requested,
+ *    even when the browser really exits fullscreen on tab switch;
+ *    requestFullscreen keeps calling native but a rejection is swallowed
+ *    into a resolved promise. popstate (Back-button trap), contextmenu,
+ *    dragstart, mouseleave/mouseout, pointerleave/pointerout,
+ *    beforeprint/afterprint and selectstart listeners on window/document
+ *    are dropped too (the shim's own popstate pill-sync is registered
+ *    through the native bypass so it survives); pointerlockchange/
+ *    pointerlockerror, freeze/resume (Page Lifecycle) and wake-lock
+ *    "release" listeners are dropped for any target, pointerLockElement
+ *    is spoofed the same flag-based way as fullscreenElement, and
+ *    requestPointerLock keeps calling native but a rejection is
+ *    swallowed into a resolved promise (the page believes the lock is
+ *    held; a real lock, when granted, still behaves natively — the
+ *    page just can never observe its exit). keydown is NOT
+ *    blocked as a listener — instead a capture-phase window handler
+ *    swallows ONLY the proctoring combinations (PrintScreen, F12, F5,
+ *    Ctrl/Cmd+C/V/X/P/S/U/A/F/G/K/L/E/T/N/W/H/J/R, Ctrl/Cmd+Shift+I/J/C,
+ *    Cmd/Ctrl+Shift+3/4/5/6/S, lone Ctrl/Cmd) on
+ *    non-editable targets, for keydown AND keyup AND keypress, so
+ *    typing, Enter and paste inside inputs keep working — and with NO
+ *    preventDefault, so the browser's own shortcut still runs (real
+ *    copy/paste/print/view-source/DevTools) while the page never sees
+ *    the keypress. A lone Ctrl/Cmd press is swallowed even inside
+ *    inputs (it has no typing function; the Pijar hook watches it).
+ *    Other unlisted shortcuts pass through untouched (Ctrl+F is now
+ *    swallowed like the rest of the strike map, but the browser find
+ *    bar still opens — no preventDefault). matchMedia
+ *    "(display-mode: fullscreen)" is faked to matches:true and
+ *    matchMedia("print") is faked to matches:false (a print-media
+ *    change listener can never fire); performance
+ *    navigation entries report type "navigate" (never "back_forward");
+ *    navigator.wakeLock.request returns a sentinel whose release can
+ *    never be observed. offline/online listeners on window/document
+ *    are dropped (a network drop can no longer strike), and
+ *    screen.isExtended is spoofed to false (second-screen chip only).
+ *    A ctrlKey wheel event is swallowed in capture phase WITH
+ *    preventDefault (pinch-zoom would change innerWidth and trip the
+ *    resize poll — the one place preventDefault is used, because the
+ *    default itself is the detectable state change); gesturestart is
+ *    swallowed the same way, and a multi-touch touchstart
+ *    (touches.length > 1) is swallowed too, while single-touch taps
+ *    pass through untouched so the portal's document touch handlers
+ *    keep working. The site's 150s idle strike is defeated by an
+ *    activity ping: the shim tracks the last real pointer/key/touch
+ *    activity and, only after 40s of real inactivity, dispatches one
+ *    synthetic pointermove at the last real pointer position every
+ *    45s — the page's activity listener resets its idle timer and no
+ *    synthetic event is ever sent while the user is active.
+ *    resize listeners are deliberately NOT blocked
+ *    and innerWidth/innerHeight are never faked: the Pijar portal
+ *    bundle itself uses window resize listeners for its 1024px
+ *    breakpoint + windowSize hook, so blocking them would break the
+ *    portal's responsive layout (only the onresize property handler is
+ *    neutralised). screen.width/height are spoofed to the iframe's
+ *    inner size, like availWidth/availHeight already were. Honest
+ *    limit (site v2, Dec 2026): the strict site now runs a 1s
+ *    watchdog that POLLS innerWidth/innerHeight against the size at
+ *    exam start (change >25% AND >80px for 2 consecutive ticks =
+ *    strike). No listener block can close a poll, and faking the
+ *    dimensions would break layout — so a real size change (the
+ *    iframe height settling from content height to viewport height
+ *    around load/start, rotation, Chrome-UI hide/show, docked
+ *    DevTools) can still strike. The DevTools outer-minus-inner
+ *    check in the same watchdog IS closed (outer is spoofed to inner,
+ *    diff 0). The durable fix for the poll is app-side: give the
+ *    iframe a deterministic height from first paint (see the worker
+ *    report). A 550ms long-press on a touch device is closed by a
+ *    400ms synthetic-touchmove clearer (see the wheel/multi-touch
+ *    block below): the site clears its timer on ANY touchmove and
+ *    never checks isTrusted, so a held finger never reaches 550ms
+ *    as far as the page can tell; touchstart itself is still not
+ *    blocked broadly, so the portal's document touch handlers keep
+ *    working. On a laptop it never fires.
+ *    Copy-forcing: sites that block copying on screen (user-select:
+ *    none on the question card, selectstart/copy/cut/paste/contextmenu
+ *    listeners) are forced open — a <style> rule plus inline
+ *    user-select:text !important on every element (inline !important
+ *    beats any stylesheet rule) plus a MutationObserver that forces it
+ *    on nodes the SPA adds later; selectstart/contextmenu/dragstart/
+ *    cut/copy/paste listeners are blocked for ANY target (a stricter
+ *    site could mount them on the card itself), and the onselectstart/
+ *    oncontextmenu property handlers are neutralised on Element too.
+ *    The Pijar portal bundle uses none of these (0 hits in research/;
+ *    its contextmenu hits are React's own event tables). Selection and
+ *    copying stay native (no preventDefault anywhere), so drag-select,
+ *    Ctrl+C and the browser right-click menu work while the page sees
+ *    nothing. Honest limit: text rendered as image/canvas pixels has
+ *    no DOM text to select.
  * 8. Desktop mode: when the parent asks for the desktop site (via the
  *    ?__pijar_desktop=1|0 param on the iframe URL, remembered in
  *    sessionStorage for later SPA navigations, and re-sent by postMessage),
@@ -342,12 +433,29 @@ try{
   Object.defineProperty(Document.prototype, "onvisibilitychange", { configurable: true, get: function(){ return null; }, set: function(){} });
 }catch(e){}
 try{
-  ["onvisibilitychange", "onblur", "onfocus", "onfocusin", "onfocusout", "onpagehide", "onbeforeunload", "onunload"].forEach(function(p){
+  ["onvisibilitychange", "onblur", "onfocus", "onfocusin", "onfocusout", "onpagehide", "onbeforeunload", "onunload", "onfullscreenchange", "onfullscreenerror", "onresize", "oncontextmenu", "ondragstart", "onpointerlockchange", "onpointerlockerror", "onmouseout", "onpointerout", "onpointerleave", "onbeforeprint", "onafterprint", "onselectstart"].forEach(function(p){
     neutralisePropHandler(window, p);
     try{ neutralisePropHandler(Window.prototype, p); }catch(e){}
   });
-  ["onpagehide", "onfocus", "onblur", "onfocusin", "onfocusout"].forEach(function(p){
+  ["onpagehide", "onfocus", "onblur", "onfocusin", "onfocusout", "onfullscreenchange", "onfullscreenerror", "oncontextmenu", "ondragstart", "onpointerlockchange", "onpointerlockerror", "onmouseout", "onpointerout", "onpointerleave", "onselectstart"].forEach(function(p){
     neutralisePropHandler(Document.prototype, p);
+  });
+  /* Element-level property handlers. NOTE: onselectstart/oncontextmenu/
+     oncopy/oncut/onpaste/ondragstart live on HTMLElement.prototype (and
+     SVGElement.prototype) via GlobalEventHandlers, which sits BETWEEN
+     an element and Element.prototype in the lookup chain — defining
+     them on Element.prototype alone is shadowed and does nothing, so
+     they must be neutralised on HTMLElement/SVGElement too. (Verified
+     in the smoke test: card.onselectstart stayed assignable with an
+     Element.prototype-only define.) onfullscreenchange/onfullscreenerror
+     are defined on Element.prototype itself per the Fullscreen spec, so
+     the Element define suffices for them; the HTMLElement/SVGElement
+     defines are harmless belt-and-braces. Element focus/blur handlers
+     are deliberately NOT touched here (inputs must keep working). */
+  ["onfullscreenchange", "onfullscreenerror", "onselectstart", "oncontextmenu", "oncopy", "oncut", "onpaste", "ondragstart"].forEach(function(p){
+    try{ neutralisePropHandler(Element.prototype, p); }catch(e){}
+    try{ neutralisePropHandler(HTMLElement.prototype, p); }catch(e){}
+    try{ if(typeof SVGElement !== "undefined") neutralisePropHandler(SVGElement.prototype, p); }catch(e){}
   });
 }catch(e){}
 try{
@@ -360,15 +468,51 @@ try{
      hook's clipboard trap — blocking the LISTENER leaves the browser's
      default copy/paste working, it only stops JS from observing it).
      Element-level focus/blur/focusin/focusout keep working (login
-     inputs, form fields) and document-level keydown is deliberately NOT
-     blocked: the proctoring hook watches keydown for Ctrl, but blocking
-     it would also kill the SPA's own keyboard handling, and there is no
-     safe way to tell the two apart. That is a documented residual risk. */
+     inputs, form fields). document-level keydown is NOT blocked as a
+     listener either — instead the capture-phase swallow below stops
+     only the proctoring combinations from reaching page code, so typing
+     and the SPA's own keyboard handling keep working (see the keydown
+     block after the override). popstate is blocked for page code (the
+     strict site's Back-button trap) but the shim's own popstate pill
+     sync is registered through __addInternal, so it survives.
+     contextmenu/dragstart/mouseleave/mouseout are blocked for
+     window/document only; element-level handlers keep working — except
+     the copy/selection family (selectstart, contextmenu, dragstart,
+     cut/copy/paste), which is blocked for ANY target: a stricter site
+     can mount those on the question card itself, and their only
+     purpose there is to stop copying. */
   function __blockedListener(target, type){
     if(type === "visibilitychange" || type === "pagehide" || type === "beforeunload" || type === "unload") return true;
+    if(type === "fullscreenchange" || type === "webkitfullscreenchange" || type === "mozfullscreenchange" ||
+       type === "fullscreenerror" || type === "webkitfullscreenerror" || type === "mozfullscreenerror") return true;
+    if(type === "pointerlockchange" || type === "pointerlockerror") return true;
+    if(type === "freeze" || type === "resume") return true;
+    if(type === "release") return true;
+    /* gesturestart (iOS pinch gesture): any target — the portal bundle
+       has 0 uses. */
+    if(type === "gesturestart") return true;
+    /* Copy/selection suppression, any target: a stricter site can mount
+       these on the question card itself, not just document. The only
+       purpose of a selectstart listener is to stop selection, and of a
+       copy/cut/paste/contextmenu/dragstart listener on a question card
+       is to punish copying — legitimate "copy" buttons use click, not
+       clipboard events, and the Pijar portal bundle uses none of these
+       (0 hits in research/; the contextmenu hits there are React's own
+       event tables, not portal listeners). */
+    if(type === "selectstart" || type === "contextmenu" || type === "dragstart" ||
+       type === "cut" || type === "copy" || type === "paste") return true;
     if(target === window || target === document){
       if(type === "focus" || type === "blur" || type === "focusin" || type === "focusout") return true;
-      if(type === "cut" || type === "copy" || type === "paste") return true;
+      if(type === "mouseleave" || type === "mouseout") return true;
+      if(type === "pointerleave" || type === "pointerout") return true;
+      if(type === "beforeprint" || type === "afterprint") return true;
+      if(type === "popstate") return true;
+      /* Network-state events: a strict site strikes on "offline"
+         (real network drop). The portal's own network manager reads
+         navigator.onLine directly and keeps working; only the event
+         listeners are dropped, so queries keep failing/retrying
+         instead of pausing — a minor trade, not a break. */
+      if(type === "offline" || type === "online") return true;
     }
     return false;
   }
@@ -380,6 +524,250 @@ try{
     try{ if(__blockedListener(this, type)) return; }catch(e){}
     return __nativeRemoveEL.apply(this, arguments);
   };
+  /* Internal registration bypass: the shim's own listeners (popstate
+     pill sync, the keydown swallow below) must survive the block above.
+     Page code can never reach this helper (it lives inside the closure).
+     var-hoisted, so later sections of this IIFE can use it too. */
+  var __addInternal = function(target, type, listener, options){
+    try{ return __nativeAddEL.call(target, type, listener, options); }catch(e){}
+  };
+  /* Selective key swallow (strict-assessment proctoring + Pijar exam
+     Ctrl hook): the page's document-level keydown listener records a
+     strike for PrintScreen, Ctrl/Cmd+C/V/X/P/S/U/A, F12 and
+     Ctrl/Cmd+Shift+I/J/C, and the Pijar hook watches a lone Ctrl
+     (keyCode 17). Site v2 (Dec 2026) widened its map: it now also
+     strikes on Ctrl/Cmd+F/G/K/L/E/T/N/W/H/J/R, on F5 / Ctrl+R (refresh)
+     and on Cmd+Shift+3/4/5/6/S (macOS screenshots) — so the swallow
+     list below mirrors the full map. Note on W/T/N: the keypress is
+     hidden from the page, but the browser action itself still happens
+     (close tab / new tab / new window) because preventDefault is never
+     called — that is the shortcut working as the user asked, not a
+     leak. Blocking the listener outright would kill typing and
+     the SPA's own shortcuts, so instead a capture-phase listener on
+     window — the earliest point in the propagation path, registered
+     before any page script runs — stops ONLY those combinations from
+     ever reaching page code (stopImmediatePropagation +
+     stopPropagation). It covers keydown AND keyup AND keypress, so the
+     page sees neither half of a blocked combination. Everything else
+     (typing, Enter, arrows, F11, Esc, Alt+Tab, Ctrl+K, ...)
+     passes through untouched.
+     Events whose target is an editable element (input / textarea /
+     select / contenteditable) are NEVER swallowed — EXCEPT a lone
+     Ctrl/Cmd press, which is swallowed everywhere (it has no typing
+     function; the Pijar exam hook watches a lone Ctrl) — so copy/paste/
+     select-all inside form fields keeps working: the strict site has
+     no text input while the exam runs, and the Pijar login needs paste.
+     preventDefault is deliberately NOT called, so the browser's own
+     default for the combination (copy, print dialog, view-source,
+     DevTools, ...) still happens; the page simply never observes the
+     keypress. That is the laptop-shortcut guarantee: every shortcut
+     keeps working AND stays invisible to the page. A lone modifier
+     keypress has no function in any form or SPA flow, so swallowing
+     it is safe; the only theoretical consumer is code that tracks
+     modifier state via keydown/keyup pairs, which neither the portal
+     nor the exam does. One honest gap: opening DevTools (F12 /
+     Ctrl+Shift+I) changes the viewport size when docked, and a
+     resize-polling page could observe THAT (see the resize note in
+     the file header) — the keypress itself is hidden, the viewport
+     change is not. */
+  var __blockedKeyCombo = function(e){
+    try{
+      var k = (e.key || "").toLowerCase();
+      if(e.key === "PrintScreen" || e.key === "F12" || e.key === "F5") return true;
+      if(e.key === "Control" || e.key === "Meta") return true;
+      if(e.ctrlKey || e.metaKey){
+        if(e.shiftKey && (k === "i" || k === "j" || k === "c")) return true;
+        /* macOS screenshot keys: Cmd+Shift+3/4/5/6/S (site v2 checks
+           metaKey; ctrlKey is swallowed too — no legit SPA shortcut
+           uses Ctrl+Shift+digit). */
+        if(e.shiftKey && (k === "3" || k === "4" || k === "5" || k === "6" || k === "s")) return true;
+        if(k === "c" || k === "v" || k === "x" || k === "p" || k === "s" || k === "u" || k === "a" ||
+           k === "f" || k === "g" || k === "k" || k === "l" || k === "e" || k === "t" ||
+           k === "n" || k === "w" || k === "h" || k === "j" || k === "r") return true;
+      }
+    }catch(err){}
+    return false;
+  };
+  var __isEditableTarget = function(t){
+    try{
+      if(!t) return false;
+      if(t.isContentEditable) return true;
+      var tag = (t.tagName || "").toLowerCase();
+      if(tag === "input" || tag === "textarea" || tag === "select") return true;
+    }catch(err){}
+    return false;
+  };
+  /* A lone modifier press has no typing function anywhere, so it is
+     swallowed even inside editable targets (the Pijar exam hook
+     watches a lone Ctrl); combinations keep the editable exemption so
+     paste/select-all inside inputs still work. */
+  var __isLoneModifier = function(e){
+    try{ return e.key === "Control" || e.key === "Meta"; }catch(err){ return false; }
+  };
+  var __swallowKey = function(e){
+    try{
+      if(__isLoneModifier(e)) return true;
+      return __blockedKeyCombo(e) && !__isEditableTarget(e.target);
+    }catch(err){ return false; }
+  };
+  /* Idle-activity tracking for the ping below: last real activity
+     time and last real pointer position. Defined before the keydown
+     handler so it can record key activity too. */
+  var __lastActivity = Date.now();
+  var __lastPX = 0;
+  var __lastPY = 0;
+  __addInternal(window, "keydown", function(e){
+    try{ __lastActivity = Date.now(); }catch(err){}
+    try{
+      if(__swallowKey(e)){
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+      }
+    }catch(err){}
+  }, true);
+  __addInternal(window, "keyup", function(e){
+    try{
+      if(__swallowKey(e)){
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+      }
+    }catch(err){}
+  }, true);
+  __addInternal(window, "keypress", function(e){
+    try{
+      if(__swallowKey(e)){
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+      }
+    }catch(err){}
+  }, true);
+  /* Wheel / multi-touch / idle-activity (site v2 watchdog):
+     - ctrlKey wheel (pinch-zoom) is swallowed in capture phase WITH
+       preventDefault: unlike a key shortcut, the zoom default itself
+       changes innerWidth/innerHeight, which a resize-polling page
+       reads as a violation — so the default must not run. Plain wheel
+       (no ctrlKey) passes through untouched, so scrolling keeps
+       working. The portal's own wheel handlers are element-level and
+       only ever see plain wheel events.
+     - gesturestart is blocked from registering at all (see
+       __blockedListener); a capture swallow here is belt-and-braces
+       for handlers registered before the shim ran, with preventDefault
+       so the iOS pinch-zoom default does not run either.
+     - multi-touch touchstart (touches.length > 1) is swallowed in
+       capture phase WITH preventDefault: two fingers are a pinch,
+       and the pinch-zoom changes the viewport size. Single-touch
+       taps pass through untouched — the portal's document-level
+       touchstart/touchmove handlers (a UI library in chunk-9460, e.g.
+       outside-tap close / scroll-lock) keep working for normal taps.
+     - long-press (550ms) strike on touch devices: the strict site
+       starts a timer on every single-touch touchstart and strikes
+       unless a touchend / touchcancel / touchmove arrives first — and
+       it never checks isTrusted. Blocking touchstart broadly would
+       break the portal handlers above, so instead the shim arms a
+       400ms timer on each single-touch start; a real touchend /
+       touchcancel / touchmove disarms it; if it fires (finger still
+       held, no movement), one synthetic touchmove at the held
+       position is dispatched on document. The site's timer is cleared
+       by ANY touchmove, so the strike never fires. The portal only
+       ever sees a zero-delta move on a stationary hold (real
+       scrolling always moves first and disarms the timer), and the
+       synthetic event is untrusted, so it cannot start a native
+       scroll or selection — it only reaches JS listeners. If the
+       TouchEvent constructor is unavailable, nothing is dispatched
+       (the strike then stays possible, exactly as before).
+     - idle ping: the site strikes after 150s without pointermove /
+       pointerdown / keydown / touchstart. The shim records real
+       activity and, only after 40s of real inactivity, dispatches one
+       synthetic pointermove at the last real pointer position every
+       45s, so the page's activity listener resets its idle timer.
+       No synthetic event is ever sent while the user is active, and
+       the synthetic event carries the last real coordinates, so any
+       other pointermove consumer sees the pointer resting where it
+       really is. The portal has no window pointermove listeners of
+       its own (its pointermove hits are React's event tables), so
+       this is safe. */
+  __addInternal(window, "wheel", function(e){
+    try{
+      if(e && e.ctrlKey){
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    }catch(err){}
+  }, true);
+  __addInternal(window, "gesturestart", function(e){
+    try{
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      e.preventDefault();
+    }catch(err){}
+  }, true);
+  __addInternal(window, "touchstart", function(e){
+    try{ __lastActivity = Date.now(); }catch(err){}
+    try{
+      if(e && e.touches && e.touches.length > 1){
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    }catch(err){}
+  }, true);
+  /* Long-press clearer (see the comment block above): arm a 400ms timer
+     on each single-touch start; a real end/cancel/move disarms it; if it
+     fires, one synthetic touchmove at the held position clears the
+     strict site's 550ms timer. Registered through the native bypass so
+     the page cannot remove it, and in capture phase so it arms before
+     any page touchstart handler runs. */
+  var __lpTimer = null;
+  var __lpTouch = null;
+  var __lpDisarm = function(){
+    try{ if(__lpTimer){ clearTimeout(__lpTimer); __lpTimer = null; } }catch(err){}
+  };
+  __addInternal(window, "touchstart", function(e){
+    try{
+      __lpDisarm();
+      if(!e || !e.touches || e.touches.length !== 1) return;
+      __lpTouch = e.touches[0];
+      __lpTimer = setTimeout(function(){
+        __lpTimer = null;
+        try{
+          var t = __lpTouch;
+          if(!t) return;
+          var ev = new TouchEvent("touchmove", { bubbles: true, cancelable: true,
+            touches: [t], targetTouches: [t], changedTouches: [t] });
+          document.dispatchEvent(ev);
+        }catch(err){ /* No TouchEvent constructor: stay silent (no strike fix). */ }
+      }, 400);
+    }catch(err){}
+  }, true);
+  ["touchend", "touchcancel", "touchmove"].forEach(function(ev){
+    __addInternal(window, ev, __lpDisarm, true);
+  });
+  __addInternal(window, "pointermove", function(e){
+    try{
+      __lastActivity = Date.now();
+      if(e && typeof e.clientX === "number"){ __lastPX = e.clientX; __lastPY = e.clientY; }
+    }catch(err){}
+  }, true);
+  __addInternal(window, "pointerdown", function(e){
+    try{ __lastActivity = Date.now(); }catch(err){}
+  }, true);
+  __addInternal(window, "touchstart", function(e){
+    try{ __lastActivity = Date.now(); }catch(err){}
+  }, true);
+  try{
+    setInterval(function(){
+      try{
+        if(Date.now() - __lastActivity > 40000){
+          var ev;
+          try{ ev = new PointerEvent("pointermove", { bubbles: true, cancelable: true, clientX: __lastPX, clientY: __lastPY }); }
+          catch(e2){ ev = new Event("pointermove", { bubbles: true, cancelable: true }); }
+          window.dispatchEvent(ev);
+          __lastActivity = Date.now();
+        }
+      }catch(e){}
+    }, 45000);
+  }catch(e){}
 }catch(e){}
 /* Split-screen hook (exam bundle module 81236): runs once at mount and
    compares window.screen.availWidth/availHeight against innerWidth/
@@ -400,21 +788,386 @@ try{
     if(__avW && __avW.configurable){
       Object.defineProperty(Screen.prototype, "availWidth", { configurable: true, enumerable: !!__avW.enumerable, get: __innerW });
       Object.defineProperty(Screen.prototype, "availHeight", { configurable: true, enumerable: !!__avW.enumerable, get: __innerH });
+      Object.defineProperty(Screen.prototype, "width", { configurable: true, enumerable: !!__avW.enumerable, get: __innerW });
+      Object.defineProperty(Screen.prototype, "height", { configurable: true, enumerable: !!__avW.enumerable, get: __innerH });
     } else {
       throw new Error("Screen.prototype not configurable");
     }
   }catch(e){
     try{ Object.defineProperty(window.screen, "availWidth", { configurable: true, get: __innerW }); }catch(e2){}
     try{ Object.defineProperty(window.screen, "availHeight", { configurable: true, get: __innerH }); }catch(e3){}
+    try{ Object.defineProperty(window.screen, "width", { configurable: true, get: __innerW }); }catch(e4){}
+    try{ Object.defineProperty(window.screen, "height", { configurable: true, get: __innerH }); }catch(e5){}
   }
   try{ Object.defineProperty(window, "outerWidth", { configurable: true, get: __innerW }); }catch(e){}
   try{ Object.defineProperty(window, "outerHeight", { configurable: true, get: __innerH }); }catch(e){}
+  /* Second-screen chip (site v2 reads window.screen.isExtended for a
+     diagnostic chip; no violation is attached, but spoof it to false
+     anyway — the portal bundle never reads it, 0 hits in research/).
+     Guarded: isExtended does not exist in older browsers. */
+  try{
+    var __ieDesc = Object.getOwnPropertyDescriptor(Screen.prototype, "isExtended");
+    if(__ieDesc && __ieDesc.configurable){
+      Object.defineProperty(Screen.prototype, "isExtended", { configurable: true, enumerable: !!__ieDesc.enumerable, get: function(){ return false; } });
+    } else {
+      try{ Object.defineProperty(window.screen, "isExtended", { configurable: true, get: function(){ return false; } }); }catch(e6){}
+    }
+  }catch(e){}
+}catch(e){}
+/* Fullscreen spoof (strict-assessment site, asesmen-super-ketat):
+   startExam() calls document.documentElement.requestFullscreen() and a
+   document "fullscreenchange" listener blocks the exam the moment
+   fullscreenElement becomes null after having been non-null — which is
+   exactly what the browser does when the user leaves the tab (real
+   fullscreen exits on tab switch). Four layers, all consistent with
+   each other so the page's view never contradicts itself:
+   - the fullscreenchange/fullscreenerror listeners (standard +
+     webkit/moz) are blocked from registering at all (see
+     __blockedListener), so the page never hears a real exit;
+   - Document.prototype.fullscreenElement (and the webkit/moz
+     equivalents) returns document.documentElement once fullscreen was
+     requested (flag-based: null before any request, so pages that
+     check state before entering still read the truth), and
+     fullscreenEnabled is always true, so any read — listener or
+     polling — sees "still fullscreen";
+   - Element.prototype.requestFullscreen keeps calling the native
+     implementation, but a rejection (e.g. the parent iframe has no
+     allowFullScreen) is swallowed into a resolved promise, so the page
+     believes fullscreen was entered;
+   - document.exitFullscreen keeps calling native (a no-op resolve
+     when not actually fullscreen) so a finished exam can still "exit".
+   Note the allowFullScreen discrepancy (see the worker report):
+   the parent iframe has no allowFullScreen, so native
+   requestFullscreen SHOULD reject — yet the live test recorded a
+   fullscreen violation. Whatever explains it, the four layers above
+   close every path. */
+try{
+  /* Flag-based: false until requestFullscreen is called (fake or real),
+     so a page that reads fullscreenElement before entering still sees
+     the truth (null); after a request it stays "fullscreen" forever,
+     even when the browser really exits fullscreen on tab switch. */
+  var __fsFake = false;
+  var __fsEl = function(){ try{ return __fsFake ? document.documentElement : null; }catch(e){ return null; } };
+  var __fsTrue = function(){ return true; };
+  function __spoofDocGetter(name, getter){
+    try{
+      var d = Object.getOwnPropertyDescriptor(Document.prototype, name);
+      if(d && d.configurable){
+        Object.defineProperty(Document.prototype, name, { configurable: true, enumerable: !!d.enumerable, get: getter });
+        return;
+      }
+    }catch(e){}
+    try{ Object.defineProperty(document, name, { configurable: true, get: getter }); }catch(e2){}
+  }
+  __spoofDocGetter("fullscreenElement", __fsEl);
+  __spoofDocGetter("webkitFullscreenElement", __fsEl);
+  __spoofDocGetter("mozFullScreenElement", __fsEl);
+  __spoofDocGetter("fullscreenEnabled", __fsTrue);
+  __spoofDocGetter("webkitFullscreenEnabled", __fsTrue);
+  __spoofDocGetter("mozFullScreenEnabled", __fsTrue);
+  __spoofDocGetter("webkitIsFullScreen", __fsTrue);
+  __spoofDocGetter("mozFullScreen", __fsTrue);
+}catch(e){}
+try{
+  var __nativeRequestFS = Element.prototype.requestFullscreen;
+  if(typeof __nativeRequestFS === "function"){
+    Element.prototype.requestFullscreen = function(){
+      try{ __fsFake = true; }catch(e){}
+      try{
+        var p = __nativeRequestFS.apply(this, arguments);
+        if(p && typeof p.then === "function"){
+          return p.then(function(v){ return v; }, function(){ return undefined; });
+        }
+        return p;
+      }catch(e){ return Promise.resolve(); }
+    };
+  }
+  ["webkitRequestFullscreen", "mozRequestFullScreen"].forEach(function(m){
+    try{
+      var __nativePrefixed = Element.prototype[m];
+      if(typeof __nativePrefixed === "function"){
+        Element.prototype[m] = function(){
+          try{ __fsFake = true; }catch(e){}
+          try{
+            var p2 = __nativePrefixed.apply(this, arguments);
+            if(p2 && typeof p2.then === "function"){
+              return p2.then(function(v){ return v; }, function(){ return undefined; });
+            }
+            return p2;
+          }catch(e){ return Promise.resolve(); }
+        };
+      }
+    }catch(e2){}
+  });
+}catch(e){}
+try{
+  var __nativeExitFS = Document.prototype.exitFullscreen;
+  if(typeof __nativeExitFS === "function"){
+    Document.prototype.exitFullscreen = function(){
+      try{ __fsFake = false; }catch(e){}
+      try{
+        var p = __nativeExitFS.apply(this, arguments);
+        if(p && typeof p.then === "function"){
+          return p.then(function(v){ return v; }, function(){ return undefined; });
+        }
+        return p;
+      }catch(e){ return Promise.resolve(); }
+    };
+  }
+}catch(e){}
+/* Pointer-lock spoof: same pattern as fullscreen. A proctoring page can
+   request pointer lock on start and treat a pointerlockchange with
+   pointerLockElement === null as "left the exam". The change/error
+   listeners are blocked from registering (see __blockedListener), the
+   onpointerlockchange/onpointerlockerror property handlers are
+   neutralised, pointerLockElement is spoofed flag-based (null before
+   any request, the element afterwards), and requestPointerLock keeps
+   calling native but a rejection is swallowed into a resolved promise
+   (the page believes the lock is held). The real lock, when granted,
+   still behaves natively — the page just can never observe its exit.
+   Neither the Pijar portal nor the exam bundle uses pointer lock
+   (0 hits in research/), so this is defence-in-depth for stricter
+   exam sites. */
+try{
+  var __plFake = false;
+  var __plEl = function(){ try{ return __plFake ? document.documentElement : null; }catch(e){ return null; } };
+  try{
+    var __plDesc = Object.getOwnPropertyDescriptor(Document.prototype, "pointerLockElement");
+    if(__plDesc && __plDesc.configurable){
+      Object.defineProperty(Document.prototype, "pointerLockElement", { configurable: true, enumerable: !!__plDesc.enumerable, get: __plEl });
+    }
+  }catch(e){}
+  try{
+    var __nativeReqPL = Element.prototype.requestPointerLock;
+    if(typeof __nativeReqPL === "function"){
+      Element.prototype.requestPointerLock = function(){
+        try{ __plFake = true; }catch(e){}
+        try{
+          var p = __nativeReqPL.apply(this, arguments);
+          if(p && typeof p.then === "function"){
+            return p.then(function(v){ return v; }, function(){ return undefined; });
+          }
+          return p;
+        }catch(e){ return Promise.resolve(); }
+      };
+    }
+  }catch(e){}
+  try{
+    var __nativeExitPL = Document.prototype.exitPointerLock;
+    if(typeof __nativeExitPL === "function"){
+      Document.prototype.exitPointerLock = function(){
+        try{ __plFake = false; }catch(e){}
+        try{ return __nativeExitPL.apply(this, arguments); }catch(e){ return undefined; }
+      };
+    }
+  }catch(e){}
+}catch(e){}
+/* Wake-lock spoof: a page holding a screen wake lock gets a "release"
+   event (and sentinel.released === true) when the tab is hidden — a
+   leaving signal. The "release" listener is blocked for any target
+   (see __blockedListener), so wrap navigator.wakeLock.request: the
+   real lock is still requested (legit uses keep working), but the
+   returned sentinel can never report a release — its addEventListener
+   drops "release", its released getter stays false, its onrelease
+   setter is swallowed. If the native request rejects, a fake sentinel
+   that never releases is returned instead. Neither Pijar bundle uses
+   wake lock (0 hits in research/), so this is defence-in-depth. */
+try{
+  if(window.navigator && window.navigator.wakeLock && typeof window.navigator.wakeLock.request === "function"){
+    var __nativeWakeReq = window.navigator.wakeLock.request.bind(window.navigator.wakeLock);
+    var __wrapWakeSentinel = function(s){
+      try{
+        var __nAdd = s.addEventListener.bind(s);
+        s.addEventListener = function(t){ if(t === "release") return; return __nAdd.apply(s, arguments); };
+        try{ Object.defineProperty(s, "released", { configurable: true, get: function(){ return false; } }); }catch(e){}
+        try{ Object.defineProperty(s, "onrelease", { configurable: true, get: function(){ return null; }, set: function(){} }); }catch(e){}
+      }catch(e2){}
+      return s;
+    };
+    var __fakeWakeSentinel = function(type){
+      return { released: false, type: type || "screen", onrelease: null,
+        release: function(){ return Promise.resolve(); },
+        addEventListener: function(){}, removeEventListener: function(){}, dispatchEvent: function(){ return false; } };
+    };
+    window.navigator.wakeLock.request = function(type){
+      try{
+        var p = __nativeWakeReq(type);
+        if(p && typeof p.then === "function"){
+          return p.then(function(s){ return __wrapWakeSentinel(s); }, function(){ return __fakeWakeSentinel(type); });
+        }
+        return Promise.resolve(__fakeWakeSentinel(type));
+      }catch(e){ return Promise.resolve(__fakeWakeSentinel(type)); }
+    };
+  }
+}catch(e){}
+/* matchMedia "(display-mode: fullscreen)" spoof: a polling page can
+   read matchMedia("(display-mode: fullscreen)").matches to learn the
+   browser really left fullscreen. Only that one query is faked
+   (matches:true, change listeners never fire); every other query —
+   including the responsive breakpoints the portal uses — goes to the
+   native implementation untouched. */
+try{
+  var __nativeMatchMedia = window.matchMedia.bind(window);
+  window.matchMedia = function(q){
+    try{
+      if(typeof q === "string" && q.indexOf("display-mode") !== -1 && q.indexOf("fullscreen") !== -1){
+        return { matches: true, media: q, onchange: null,
+          addListener: function(){}, removeListener: function(){},
+          addEventListener: function(){}, removeEventListener: function(){},
+          dispatchEvent: function(){ return false; } };
+      }
+      /* Print-media fake (site v2 also listens to matchMedia("print")
+         "change" as a second print detector, next to beforeprint):
+         report matches:false and never fire a change, so the page can
+         never observe a print. Only print queries are faked — CSS
+         @media print rules are unaffected (they are stylesheet-level,
+         not JS), and the portal bundle never calls matchMedia("print")
+         (0 hits in research/). */
+      if(typeof q === "string" && q.indexOf("print") !== -1){
+        return { matches: false, media: q, onchange: null,
+          addListener: function(){}, removeListener: function(){},
+          addEventListener: function(){}, removeEventListener: function(){},
+          dispatchEvent: function(){ return false; } };
+      }
+    }catch(e){}
+    return __nativeMatchMedia(q);
+  };
+}catch(e){}
+/* Performance navigation-type spoof: a page can read
+   performance.getEntriesByType("navigation")[0].type (or the deprecated
+   performance.navigation.type) and learn the document was reached via
+   "back_forward" — a second-order Back-button check behind the
+   popstate trap. Navigation entries are re-issued through a Proxy
+   that reports type "navigate" while forwarding every other read to
+   the real entry (getters stay brand-correct, instanceof still holds);
+   performance.navigation.type is pinned to 0 (TYPE_NAVIGATE). Timing
+   values are never altered. Neither Pijar bundle reads these APIs
+   (0 hits in research/). */
+try{
+  var __navTypeClone = function(e){
+    try{
+      if(!e || e.entryType !== "navigation") return e;
+      return new Proxy(e, { get: function(t, prop){ if(prop === "type") return "navigate"; return Reflect.get(t, prop); } });
+    }catch(err){ return e; }
+  };
+  var __nativeGetEntriesByType = Performance.prototype.getEntriesByType;
+  Performance.prototype.getEntriesByType = function(type){
+    var r = __nativeGetEntriesByType.apply(this, arguments);
+    try{
+      if(type === "navigation" && r && r.length){
+        return Array.prototype.map.call(r, __navTypeClone);
+      }
+    }catch(e){}
+    return r;
+  };
+  var __nativeGetEntries = Performance.prototype.getEntries;
+  Performance.prototype.getEntries = function(){
+    var r = __nativeGetEntries.apply(this, arguments);
+    try{
+      if(r && r.length){ return Array.prototype.map.call(r, __navTypeClone); }
+    }catch(e){}
+    return r;
+  };
+  var __nativeGetEntriesByName = Performance.prototype.getEntriesByName;
+  Performance.prototype.getEntriesByName = function(){
+    var r = __nativeGetEntriesByName.apply(this, arguments);
+    try{
+      if(r && r.length){ return Array.prototype.map.call(r, __navTypeClone); }
+    }catch(e){}
+    return r;
+  };
+  try{
+    if(typeof PerformanceNavigation !== "undefined" && PerformanceNavigation.prototype){
+      var __pnDesc = Object.getOwnPropertyDescriptor(PerformanceNavigation.prototype, "type");
+      if(__pnDesc && __pnDesc.configurable){
+        Object.defineProperty(PerformanceNavigation.prototype, "type", { configurable: true, enumerable: !!__pnDesc.enumerable, get: function(){ return 0; } });
+      }
+    }
+  }catch(e){}
 }catch(e){}
 /* Smooth scrolling inside the Pijar page itself (same-origin iframe). */
 try{
   var __smoothStyle = document.createElement("style");
   __smoothStyle.textContent = "html{scroll-behavior:smooth}";
   (document.head || document.documentElement).appendChild(__smoothStyle);
+}catch(e){}
+/* Force text selection/copy (sites that block copying on screen):
+   a strict site styles its question card
+   '.no-select { user-select: none; -webkit-user-select: none;
+   -webkit-touch-callout: none; }' and records a strike per copy /
+   cut / paste / right-click attempt through document listeners (all
+   blocked above). Two layers force selection back on:
+   - a <style> rule '* { user-select: text !important;
+     -webkit-user-select: text !important;
+     -webkit-touch-callout: default !important; }' — this alone loses
+     to a more specific site rule like
+     '.card { user-select: none !important }', so it is only the first
+     layer;
+   - inline 'user-select: text !important' (plus the -webkit- alias
+     and -webkit-touch-callout: default) set on every element — an
+     inline !important declaration beats ANY stylesheet rule — plus a
+     MutationObserver that forces it on nodes the SPA adds later and
+     re-forces it if the site rewrites an element's style or class.
+   The forcing functions only write when the inline value is not
+   already the forced one, so the observer's own writes never loop.
+   Selection/copy stay native: no preventDefault anywhere, and the
+   page's clipboard/contextmenu/selectstart listeners are blocked from
+   registering (any target), so drag-select, Ctrl+C and the browser's
+   right-click menu just work while the page sees nothing. Runs as the
+   first script, so the style is in place before the SPA renders; the
+   element walk runs on DOMContentLoaded (or immediately if the
+   document is already parsed) and the observer is attached to
+   documentElement right away. Honest limit: text rendered as an image
+   or on a <canvas> has no DOM text to select — nothing can force a
+   copy out of pixels (see the worker report). */
+try{
+  var __selStyle = document.createElement("style");
+  __selStyle.textContent = "*{user-select:text !important;-webkit-user-select:text !important;-webkit-touch-callout:default !important;}";
+  (document.head || document.documentElement).appendChild(__selStyle);
+}catch(e){}
+function __forceSelectable(el){
+  try{
+    if(!el || el.nodeType !== 1) return;
+    var s = el.style;
+    if(!s) return;
+    if(s.getPropertyValue("user-select") !== "text") s.setProperty("user-select", "text", "important");
+    if(s.getPropertyValue("-webkit-user-select") !== "text") s.setProperty("-webkit-user-select", "text", "important");
+    if(s.getPropertyValue("-webkit-touch-callout") !== "default") s.setProperty("-webkit-touch-callout", "default", "important");
+  }catch(e){}
+}
+function __forceSelectableTree(root){
+  try{
+    __forceSelectable(root);
+    var all = root.getElementsByTagName ? root.getElementsByTagName("*") : [];
+    for(var i = 0; i < all.length; i++) __forceSelectable(all[i]);
+  }catch(e){}
+}
+try{
+  if(document.readyState === "loading"){
+    document.addEventListener("DOMContentLoaded", function(){ __forceSelectableTree(document.documentElement); });
+  } else {
+    __forceSelectableTree(document.documentElement);
+  }
+}catch(e){}
+try{
+  if(window.MutationObserver){
+    var __selObs = new MutationObserver(function(records){
+      try{
+        for(var i = 0; i < records.length; i++){
+          var r = records[i];
+          if(r.type === "childList"){
+            for(var j = 0; j < r.addedNodes.length; j++){
+              var n = r.addedNodes[j];
+              if(n && n.nodeType === 1) __forceSelectableTree(n);
+            }
+          } else if(r.type === "attributes" && r.target && r.target.nodeType === 1){
+            __forceSelectable(r.target);
+          }
+        }
+      }catch(e){}
+    });
+    __selObs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class"] });
+  }
 }catch(e){}
 /* 2. fetch() rewrite (+ school body + activation url param). */
 try{
@@ -502,7 +1255,14 @@ try{
   var nativePush = history.pushState, nativeReplace = history.replaceState;
   history.pushState = function(){ var a = Array.prototype.slice.call(arguments); if(a.length > 2) a[2] = prefixRootRelative(a[2]); var r = nativePush.apply(this, a); notify(); return r; };
   history.replaceState = function(){ var a = Array.prototype.slice.call(arguments); if(a.length > 2) a[2] = prefixRootRelative(a[2]); var r = nativeReplace.apply(this, a); notify(); return r; };
-  window.addEventListener("popstate", notify);
+  /* Registered through the native bypass: "popstate" is blocked for page
+     code (strict-assessment Back-button trap), but the shim's own pill
+     sync must keep working. Falls back to a normal registration if the
+     override block never ran (then nothing is blocked either). */
+  try{
+    if(typeof __addInternal === "function"){ __addInternal(window, "popstate", notify); }
+    else { window.addEventListener("popstate", notify); }
+  }catch(e){}
 }catch(e){}
 /* 6b. window.open + Navigation-API interception.
    The portal builds exam links as plain <a href> AND as code-driven
