@@ -190,7 +190,14 @@ export async function proxyToUpstream(
   const path = pathSegments
     .map((s) => encodeURIComponent(s))
     .join("/");
-  const search = req.nextUrl.search;
+  // Internal-only param: the parent tells the bridge shim which navigator
+  // mode (desktop/mobile) to report via ?__pijar_desktop=1|0 on the iframe
+  // URL. It must never reach upstream (the SPA never sees it either: the
+  // shim strips it from the visible URL before the bundle runs).
+  const upstreamParams = new URLSearchParams(req.nextUrl.search);
+  upstreamParams.delete("__pijar_desktop");
+  const qs = upstreamParams.toString();
+  const search = qs ? `?${qs}` : "";
   const upstreamUrl = `${upstreamOrigin}/${path}${search}`;
 
   // Forward headers, minus hop-by-hop ones; force identity encoding so we

@@ -29,6 +29,18 @@
  *    path to the parent window so the address pill stays in sync.
  * 6. Intercepts clicks on absolute Pijar links so navigation stays inside
  *    the iframe (via the virtual path) instead of leaving the app.
+ * 7. Stay-put: always reports document.visibilityState "visible" /
+ *    document.hidden false / hasFocus() true, and drops visibilitychange
+ *    listeners (any target) plus window-level focus/blur listeners, so
+ *    switching tabs/apps and coming back never triggers a refetch or a
+ *    reload. Timers are untouched, so the session timer's own liveness
+ *    checks (gated on visibilityState === "visible") keep running.
+ * 8. Desktop mode: when the parent asks for the desktop site (via the
+ *    ?__pijar_desktop=1|0 param on the iframe URL, remembered in
+ *    sessionStorage for later SPA navigations, and re-sent by postMessage),
+ *    spoofs navigator.userAgent / platform / vendor / userAgentData to a
+ *    desktop Chrome before the SPA bundle runs. The param is stripped from
+ *    the visible URL immediately so the SPA never sees it.
  *
  * Plain JS, no build step. Kept defensive: it must never break the SPA's own
  * code, so every block is wrapped in try/catch where failure is survivable.
@@ -106,6 +118,74 @@ function virtualPath(){
   return p + window.location.search + window.location.hash;
 }
 function currentFull(){ return window.location.pathname + window.location.search + window.location.hash; }
+/* 8. Desktop mode: spoof a desktop Chrome navigator when the parent asks for
+   it. Runs BEFORE the SPA bundle (defer) executes, so the SPA reads the
+   spoofed values on its very first access. Mode source, in order:
+   ?__pijar_desktop=1|0 on the iframe URL (set by the parent, stripped from
+   the visible URL below) -> sessionStorage (survives SPA navigations that
+   carry no param) -> default true (the parent's default is desktop ON). */
+var DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+var DESKTOP_PLATFORM = "Win32";
+var DESKTOP_VENDOR = "Google Inc.";
+function readDesktopMode(){
+  try{
+    var q = new URLSearchParams(window.location.search);
+    var p = q.get("__pijar_desktop");
+    if(p === "1") return true;
+    if(p === "0") return false;
+  }catch(e){}
+  try{
+    var s = window.sessionStorage.getItem("__pijar_desktop");
+    if(s === "1") return true;
+    if(s === "0") return false;
+  }catch(e){}
+  return true;
+}
+function spoofNavProp(name, value){
+  try{
+    var d = Object.getOwnPropertyDescriptor(Navigator.prototype, name);
+    if(d && d.configurable){
+      Object.defineProperty(Navigator.prototype, name, { configurable: true, enumerable: !!d.enumerable, get: function(){ return value; } });
+      return;
+    }
+  }catch(e){}
+  try{ Object.defineProperty(window.navigator, name, { configurable: true, get: function(){ return value; } }); }catch(e2){}
+}
+var __desktopMode = readDesktopMode();
+try{
+  var __q = new URLSearchParams(window.location.search);
+  if(__q.has("__pijar_desktop")){
+    try{ window.sessionStorage.setItem("__pijar_desktop", __desktopMode ? "1" : "0"); }catch(e){}
+    __q.delete("__pijar_desktop");
+    var __rest = __q.toString();
+    try{ history.replaceState(history.state, "", window.location.pathname + (__rest ? "?" + __rest : "") + window.location.hash); }catch(e2){}
+  }
+}catch(e){}
+if(__desktopMode){
+  try{
+    spoofNavProp("userAgent", DESKTOP_UA);
+    spoofNavProp("platform", DESKTOP_PLATFORM);
+    spoofNavProp("vendor", DESKTOP_VENDOR);
+    try{
+      var __brands = [{ brand: "Google Chrome", version: "131" }, { brand: "Chromium", version: "131" }, { brand: "Not_A Brand", version: "24" }];
+      var __uad = {
+        brands: __brands, mobile: false, platform: "Windows",
+        getHighEntropyValues: function(){ return Promise.resolve({ architecture: "x86", bitness: "64", brands: __brands, mobile: false, model: "", platform: "Windows", platformVersion: "15.0.0", uaFullVersion: "131.0.0.0", wow64: false }); }
+      };
+      spoofNavProp("userAgentData", __uad);
+    }catch(e){}
+  }catch(e){}
+}
+/* The parent also re-sends the mode on every iframe load; remember it for
+   later SPA navigations inside this iframe (same tab -> same sessionStorage). */
+try{
+  window.addEventListener("message", function(e){
+    try{
+      if(!e.data || e.data.type !== "pijar-desktop-mode") return;
+      try{ window.sessionStorage.setItem("__pijar_desktop", e.data.desktop ? "1" : "0"); }catch(err){}
+    }catch(err){}
+  });
+}catch(e){}
 /* 1. Normalise URL before the SPA bundle (defer) executes. */
 try{
   var v = virtualPath();
@@ -132,6 +212,59 @@ try{
       });
     })(cookieDesc.set, cookieDesc.get);
   }
+}catch(e){}
+/* 7. Stay-put: never report leaving the tab, never refetch on return.
+   The SPA uses React Query (its focus manager refetches on visibilitychange
+   + window focus) and an exam/session timer gated on
+   document.visibilityState === "visible". So:
+   - always report visible / not-hidden / hasFocus() true, so the session
+     timer keeps scheduling its liveness checks and the session stays alive;
+   - drop visibilitychange listeners entirely (window + document + any
+     target) so coming back can never trigger a refetch;
+   - drop window-level focus/blur listeners only (React Query's focus
+     manager listens on window; element focus - inputs, clicks, login -
+     is untouched, so typing and navigation keep working).
+   Timers (setInterval/setTimeout) are NOT touched: with visibility faked
+   "visible", the session timer's own checks keep running as usual. */
+try{
+  var __visDesc = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState");
+  if(__visDesc && __visDesc.configurable){
+    Object.defineProperty(Document.prototype, "visibilityState", { configurable: true, enumerable: !!__visDesc.enumerable, get: function(){ return "visible"; } });
+  }
+}catch(e){}
+try{
+  var __hidDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
+  if(__hidDesc && __hidDesc.configurable){
+    Object.defineProperty(Document.prototype, "hidden", { configurable: true, enumerable: !!__hidDesc.enumerable, get: function(){ return false; } });
+  }
+}catch(e){}
+try{ Document.prototype.hasFocus = function(){ return true; }; }catch(e){}
+try{
+  Object.defineProperty(Document.prototype, "onvisibilitychange", { configurable: true, get: function(){ return null; }, set: function(){} });
+}catch(e){}
+try{
+  Object.defineProperty(window, "onvisibilitychange", { configurable: true, get: function(){ return null; }, set: function(){} });
+}catch(e){}
+try{
+  var __nativeAddEL = EventTarget.prototype.addEventListener;
+  var __nativeRemoveEL = EventTarget.prototype.removeEventListener;
+  EventTarget.prototype.addEventListener = function(type, listener, options){
+    try{
+      if(type === "visibilitychange") return;
+      if((type === "focus" || type === "blur") && this === window) return;
+    }catch(e){}
+    return __nativeAddEL.apply(this, arguments);
+  };
+  EventTarget.prototype.removeEventListener = function(type, listener, options){
+    try{ if(type === "visibilitychange") return; }catch(e){}
+    return __nativeRemoveEL.apply(this, arguments);
+  };
+}catch(e){}
+/* Smooth scrolling inside the Pijar page itself (same-origin iframe). */
+try{
+  var __smoothStyle = document.createElement("style");
+  __smoothStyle.textContent = "html{scroll-behavior:smooth}";
+  (document.head || document.documentElement).appendChild(__smoothStyle);
 }catch(e){}
 /* 2. fetch() rewrite (+ school body + activation url param). */
 try{

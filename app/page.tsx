@@ -102,11 +102,29 @@ function IconOpen() {
     </svg>
   );
 }
+function IconExpand() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z" />
+    </svg>
+  );
+}
+
+/** Iframe URL for a tab: the parent's desktop-mode choice travels as a
+ * query param the proxy strips before forwarding upstream (see lib/proxy.ts);
+ * the bridge shim reads it before the SPA bundle runs. Changing the param
+ * reloads the iframe (same path, session kept via first-party cookies). */
+function iframeSrc(tab: Tab, desktop: boolean): string {
+  const base = `${PORTAL_PREFIX}${tab.path}`;
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}__pijar_desktop=${desktop ? "1" : "0"}`;
+}
 
 export default function Page() {
   const [tabs, setTabs] = useState<Tab[]>(() => [newTab(LOGIN_PATH)]);
   const [activeId, setActiveId] = useState<string>(() => tabs[0].id);
   const [desktopMode, setDesktopMode] = useState(true);
+  const [chromeHidden, setChromeHidden] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -155,6 +173,41 @@ export default function Page() {
     );
   }, [activeId]);
 
+  // Hide / restore the whole Chrome-like UI. The iframes stay mounted (and
+  // their sessions alive) — only the toolbar collapses via CSS and a small
+  // floating button appears to bring it back. Escape restores it too.
+  const hideChrome = useCallback(() => {
+    setMenuOpen(false);
+    setSwitcherOpen(false);
+    setChromeHidden(true);
+  }, []);
+  const restoreChrome = useCallback(() => setChromeHidden(false), []);
+
+  useEffect(() => {
+    if (!chromeHidden) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setChromeHidden(false);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [chromeHidden]);
+
+  // Re-send the desktop-mode choice to the iframe on every (re)load so the
+  // shim can remember it for later SPA navigations in the same iframe.
+  const notifyDesktopMode = useCallback(
+    (frame: HTMLIFrameElement | null) => {
+      try {
+        frame?.contentWindow?.postMessage(
+          { type: "pijar-desktop-mode", desktop: desktopMode },
+          "*",
+        );
+      } catch {
+        // postMessage to the same-origin iframe does not throw usefully.
+      }
+    },
+    [desktopMode],
+  );
+
   const openNewTab = useCallback(() => {
     const tab = newTab(LOGIN_PATH);
     setTabs((prev) => [...prev, tab]);
@@ -198,7 +251,7 @@ export default function Page() {
   }, [realUrl]);
 
   return (
-    <div className="chrome">
+    <div className={chromeHidden ? "chrome chrome-hidden" : "chrome"}>
       <div className="toolbar">
         <button
           className="icon-btn"
@@ -286,8 +339,9 @@ export default function Page() {
               ref={(el) => {
                 iframeRefs.current[tab.id] = el;
               }}
-              src={`${PORTAL_PREFIX}${tab.path}`}
+              src={iframeSrc(tab, desktopMode)}
               title={titleFor(tab.path)}
+              onLoad={(e) => notifyDesktopMode(e.currentTarget)}
               style={{ display: tab.id === activeTab.id ? "block" : "none" }}
             />
           ))}
@@ -381,6 +435,14 @@ export default function Page() {
             >
               <IconOpen /> Buka di browser
             </button>
+            <button
+              className="menu-item"
+              type="button"
+              data-testid="chrome-hide-toggle"
+              onClick={hideChrome}
+            >
+              <IconExpand /> Sembunyikan tampilan Chrome
+            </button>
             <div className="menu-sep" />
             <div className="menu-note">
               Login diteruskan lewat server aplikasi ini agar bisa dibuka di
@@ -391,6 +453,19 @@ export default function Page() {
       )}
 
       {copied && <div className="copied-toast">Alamat disalin</div>}
+
+      {chromeHidden && (
+        <button
+          className="chrome-fab"
+          type="button"
+          data-testid="chrome-restore-fab"
+          aria-label="Tampilkan tampilan Chrome"
+          title="Tampilkan tampilan Chrome (Esc)"
+          onClick={restoreChrome}
+        >
+          <IconExpand />
+        </button>
+      )}
     </div>
   );
 }
