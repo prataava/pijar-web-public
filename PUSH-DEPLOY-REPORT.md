@@ -30,7 +30,8 @@ Setiap batch: `github push-files` (kartu persetujuan user, semua `approved`) →
 | 2 — kode | `95716c22b79f4fd91e555880e983b32b51648692` | `lib/bridge-shim.ts`, `lib/bridge-shim.min.ts`, `lib/proxy.ts`, `app/page.tsx`, `app/globals.css`, `app/shim.js/route.ts` (6) | `feat: external minified shim via /shim.js (R2/R3), desktop-scale + proxy hardening, long-press close` |
 | 3 — tes | `de2ccc8e5feb12670683d0daa299562f3420c6f6` | `scripts/minify-shim.cjs`, `scripts/test-fake-all-detect.cjs`, `scripts/test-desktop-scale.cjs`, `scripts/test-proxy-audit.cjs`, `scripts/test-anti-detect.cjs` (5) | `test: fake-all-detect suite (41 checks) + desktop-scale/proxy-audit suites + anti-detect shim-delivery checks` |
 | 4 — docs | `ae1b28601615efd06270f795d40b1aaaeb37c33f` | 11 laporan MD (lihat tabel §1) | `docs: audit total, perf baseline, strict-site scan + worker and verification reports` |
-| 5 — laporan ini | _(diisi setelah push batch 5)_ | `PUSH-DEPLOY-REPORT.md` (1) | `docs: push + deploy + live verification report (275/275 tree)` |
+| 5 — laporan ini | `c39ff3846c89a52b4ec1c491e9e735a225251ccf` | `PUSH-DEPLOY-REPORT.md` (1) | `docs: push + deploy + live verification report (275/275 tree)` |
+| 5b — isi SHA batch 5 | _(diisi setelah push batch 5b)_ | `PUSH-DEPLOY-REPORT.md` (1, revisi baris ini) | `docs: record push-deploy report commit SHA` |
 
 Sync record `~/workspace/pijar-web-public.muse-github-snapshot-sync.json` diperbarui per batch (15 entri setelah batch 4; +1 setelah batch 5). Catatan insiden kecil: update sync record batch 1 sempat gagal sekali (`NameError: import os` lupa) — file `.tmp-batch1` tertinggal, sudah dibersihkan dan kedua entri (batch 1+2) ditulis ulang dengan benar; tidak ada push yang terpengaruh.
 
