@@ -119,6 +119,42 @@ function sleep(ms: number): Promise<void> {
 function normKey(s: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
+/** Decode HTML entity di hasil terjemahan mentah (MyMemory kadang
+ *  mengembalikan "&#x0D;", "&amp;", "&#39;" tanpa decode). Tangani
+ *  entity bernama umum, numerik desimal (&#13;) dan heksadesimal
+ *  (&#x0D;). Entity yang tidak dikenal dibiarkan apa adanya. CR hasil
+ *  decode dinormalisasi ke LF agar tidak ada carriage return liar
+ *  di hasil. */
+function decodeHtmlEntities(s: string): string {
+  const named: Record<string, string> = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: "\u00a0",
+  };
+  const decoded = s.replace(
+    /&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g,
+    (m, body: string) => {
+      if (body[0] === "#") {
+        const hex = body[1] === "x" || body[1] === "X";
+        const code = parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
+        if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return m;
+        // Buang karakter kontrol C0 (kecuali tab/LF/CR) hasil decode.
+        if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d)
+          return "";
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return m;
+        }
+      }
+      return named[body] ?? m;
+    },
+  );
+  return decoded.replace(/\r\n?/g, "\n");
+}
 
 /* ---------- heuristik lokal Bahasa Indonesia (P1, Des 2026) ----------
  * Dipakai SEBELUM upstream supaya kalimat Indonesia tidak dikirim ke
@@ -129,7 +165,12 @@ function normKey(s: string): string {
  * (-nya, meng-/meny-) karena pola longgar ("sy", "ng", "me-") justru
  * mengenai kata Inggris ("system", "mental", "message").
  * Aturan: lewati bila >= 2 kata fungsi, atau >= 1 kata fungsi + >= 1
- * pola, atau >= 2 pola. */
+ * pola, atau >= 2 pola. Tambahan (Des 2026): SATU kata penanda kuat
+ * (mis. "selamat") sudah cukup — frasa pendek yang umum seperti
+ * "Selamat pagi" / "Terima kasih" punya 0 kata fungsi dan 0 pola,
+ * tapi jelas Indonesia. Daftar penanda sengaja TIDAK berisi kata yang
+ * juga kata Inggris ("sore", "halo") supaya frasa Inggris pendek
+ * ("Good morning", "Hello world") tidak ikut ter-skip. */
 const ID_FUNCTION_WORDS = new Set([
   "yang", "dan", "di", "ke", "dari", "adalah", "silakan", "untuk",
   "dengan", "ini", "itu", "saya", "kami", "kita", "mereka", "dia",
@@ -140,6 +181,10 @@ const ID_FUNCTION_WORDS = new Set([
   "sedang", "masih", "ialah", "yakni", "kepada", "hingga", "sampai",
   "serta", "namun", "lalu", "kemudian", "tersebut", "telah",
 ]);
+const ID_STRONG_WORDS = new Set([
+  "selamat", "pagi", "siang", "malam", "terima", "kasih", "tolong",
+  "maaf", "apa", "kabar", "bagaimana", "silahkan",
+]);
 function looksIndonesian(text: string): boolean {
   const words = text
     .toLowerCase()
@@ -147,6 +192,8 @@ function looksIndonesian(text: string): boolean {
     .split(/\s+/)
     .filter(Boolean);
   if (words.length === 0) return false;
+  // Satu kata penanda kuat sudah cukup (lihat ID_STRONG_WORDS).
+  if (words.some((w) => ID_STRONG_WORDS.has(w))) return true;
   let funcCount = 0;
   let patternCount = 0;
   for (const w of words) {
@@ -265,7 +312,7 @@ async function translateGtx(
       detectedVotes.push(data[2].toLowerCase());
     parts.push(joined);
   }
-  const translated = joinChunks(parts, chunks);
+  const translated = decodeHtmlEntities(joinChunks(parts, chunks));
   let detected = "";
   if (sl === "auto" && detectedVotes.length > 0) {
     const votes = new Map<string, number>();
@@ -328,7 +375,7 @@ async function translateMyMemory(text: string): Promise<EngineResult | null> {
     parts.push(t);
   }
   return {
-    translated: joinChunks(parts, chunks),
+    translated: decodeHtmlEntities(joinChunks(parts, chunks)),
     sourceLang: "en",
     skipped: false,
   };

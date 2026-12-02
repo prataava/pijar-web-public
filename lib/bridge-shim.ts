@@ -2280,6 +2280,10 @@ try{
    listener shim sendiri. */
 try{
   var __trOriginal = new WeakMap();
+  /* PERF-SATSET: cache visibilitas per parent selama satu pass
+     (lihat __trVisible) — WeakMap baru tiap pass, dibuat di
+     __trCollect / __trReapply. */
+  var __trVisCache = null;
   var __trIdByNode = new WeakMap();
   var __trNodeById = {};
   var __trTranslatedById = {};
@@ -2409,8 +2413,21 @@ try{
     try{
       var el = node.parentElement;
       if(!el) return false;
+      /* PERF-SATSET: banyak text node berbagi satu parent — getClientRects
+         (pemaksa layout) di-cache per elemen selama satu pass collect /
+         reapply, bukan dipanggil per node. Cache direset tiap pass
+         (__trCollect / __trReapply) supaya perubahan layout antar pass
+         tetap terbaca. */
+      try{
+        if(__trVisCache){
+          var cv = __trVisCache.get(el);
+          if(typeof cv === "boolean") return cv;
+        }
+      }catch(e){}
       var rects = el.getClientRects();
-      return !!(rects && rects.length > 0);
+      var vis = !!(rects && rects.length > 0);
+      try{ if(__trVisCache) __trVisCache.set(el, vis); }catch(e){}
+      return vis;
     }catch(e){ return true; }
   }
   function __trWrap(orig, translated){
@@ -2503,6 +2520,8 @@ try{
   }
   function __trCollect(){
     var items = [];
+    /* PERF-SATSET: reset cache visibilitas untuk pass ini. */
+    try{ __trVisCache = (typeof WeakMap !== "undefined") ? new WeakMap() : null; }catch(e){ __trVisCache = null; }
     try{ __trCollectFromDoc(document, "0", items); }catch(e){}
     return items;
   }
@@ -2574,7 +2593,17 @@ try{
      teks di __trCollectFromDoc) — shim di dalam iframe itu TIDAK
      menjalankan OCR sendiri karena collect tidak diteruskan ke bawah.
      "apply-ocr" yang id-nya bukan milik dokumen ini diteruskan ke
-     bawah (jaga-jaga) supaya tetap sampai ke shim pemilik gambar. */
+     bawah (jaga-jaga) supaya tetap sampai ke shim pemilik gambar.
+     Tombol "Terjemah gambar (OCR)" (Des 2026): parent -> shim
+     { action: "collect-ocr", requestId } = OCR saja tanpa collect
+     teks; manual=true mereset latch __trOcrFailed supaya tombol bisa
+     mencoba lagi. { action: "clear-ocr" } = hapus overlay OCR saja.
+     Shim -> parent  { type: "pijar-translate-ocr-done", requestId,
+                       images, lines } = satu jalan OCR selesai
+     (termasuk 0 gambar / 0 baris, supaya parent bisa toast jujur);
+     { type: "pijar-translate-ocr-error", requestId,
+       reason: "load-failed" } = worker gagal dimuat. Jalan OCR yang
+     datang saat worker sibuk DIANTREKAN (__trOcrQueue), bukan dibuang. */
   var __trOcrCache = {};
   var __trOcrById = {};
   var __trOcrOverlayById = {};
@@ -2583,6 +2612,18 @@ try{
   var __trOcrWorkerPromise = null;
   var __trOcrFailed = false;
   var __trOcrBusy = false;
+  /* Tombol "Terjemah gambar (OCR)" (Des 2026): OCR on-demand tanpa
+     collect teks. __trOcrQueue = antrean jalan OCR saat worker sedang
+     sibuk (sebelumnya pending dibuang diam-diam); __trOcrJobs =
+     hitung per-requestId supaya parent tahu kapan satu jalan OCR
+     selesai (done) atau worker gagal (error) — umpan balik jujur,
+     bukan diam. */
+  var __trOcrQueue = [];
+  var __trOcrJobs = {};
+  /* PERF-SATSET: timer tunda kickoff OCR sesudah "collect" (lihat
+     __trOnMessage) — teks halaman tidak boleh antre di belakang
+     muat worker Tesseract. Timer dibatalkan saat "restore". */
+  var __trOcrKickTimer = 0;
   function __trOcrHash(s){
     var h = 0;
     try{
@@ -2789,16 +2830,53 @@ try{
       window.parent.postMessage({ type: "pijar-translate-ocr", requestId: requestId, imageId: imageId,
         lines: lines, imgW: imgW, imgH: imgH }, window.location.origin);
     }catch(e){}
+    /* Hitung jalan OCR per requestId: sesudah semua gambar terposting
+       (termasuk yang 0 baris), kirim ringkasan done supaya parent bisa
+       memberi toast jujur ("Tidak ada teks…") — bukan diam. */
+    try{
+      var job = __trOcrJobs[requestId];
+      if(job){
+        job.received += 1;
+        job.lines += (lines || []).length;
+        if(job.received >= job.expected){
+          var totalLines = job.lines;
+          var n = job.expected;
+          delete __trOcrJobs[requestId];
+          __trOcrPostDone(requestId, n, totalLines);
+        }
+      }
+    }catch(e){}
+  }
+  function __trOcrPostDone(requestId, images, lines){
+    try{
+      window.parent.postMessage({ type: "pijar-translate-ocr-done", requestId: requestId, images: images, lines: lines }, window.location.origin);
+    }catch(e){}
+  }
+  function __trOcrPostError(requestId, reason){
+    try{
+      delete __trOcrJobs[requestId];
+      window.parent.postMessage({ type: "pijar-translate-ocr-error", requestId: requestId, reason: reason }, window.location.origin);
+    }catch(e){}
+  }
+  function __trOcrDrainQueue(){
+    try{
+      if(__trOcrBusy) return;
+      var q = __trOcrQueue.shift();
+      if(q) __trOcrRun(q.requestId, q.pending);
+    }catch(e){}
   }
   function __trOcrRun(requestId, pending){
-    if(__trOcrBusy || !pending || pending.length === 0) return;
+    if(!pending || pending.length === 0) return;
+    /* Worker sibuk (jalan OCR lain masih berjalan): ANTREKAN, jangan
+       buang — antrean dikuras saat jalan sebelumnya selesai. */
+    if(__trOcrBusy){ __trOcrQueue.push({ requestId: requestId, pending: pending }); return; }
     __trOcrBusy = true;
     try{
       window.parent.postMessage({ type: "pijar-translate-images", requestId: requestId,
         images: pending.map(function(p){ return { id: p.id, kind: p.kind, alt: p.alt }; }) }, window.location.origin);
     }catch(e){}
     __trOcrLoadWorker().then(function(worker){
-      if(!worker){ __trOcrBusy = false; return; }
+      if(!worker){ __trOcrBusy = false; __trOcrPostError(requestId, "load-failed"); __trOcrDrainQueue(); return; }
       var chain = Promise.resolve();
       pending.forEach(function(img){
         chain = chain.then(function(){
@@ -2835,17 +2913,30 @@ try{
             __trOcrPost(img.id, lines, prep.w, prep.h, requestId);
           }).catch(function(e){
             __trOcrCache[key] = { lines: [], imgW: prep.w, imgH: prep.h };
+            /* Gambar gagal di-OCR tetap diposting (0 baris) supaya
+               hitung job selesai dan parent tidak menunggu selamanya. */
+            __trOcrPost(img.id, [], prep.w, prep.h, requestId);
           });
         });
       });
-      return chain.then(function(){ __trOcrBusy = false; });
-    }).catch(function(e){ __trOcrBusy = false; });
+      return chain.then(function(){ __trOcrBusy = false; __trOcrDrainQueue(); });
+    }).catch(function(e){ __trOcrBusy = false; __trOcrPostError(requestId, "load-failed"); __trOcrDrainQueue(); });
   }
-  function __trOcrKickoff(requestId){
+  function __trOcrKickoff(requestId, manual){
     try{
-      if(__trOcrFailed) return;
+      if(__trOcrFailed){
+        if(!manual) return;
+        /* Pemicu manual (tombol OCR): latch gagal BUKAN permanen —
+           beri satu kesempatan lagi memuat worker. */
+        __trOcrFailed = false;
+        if(!__trOcrWorker) __trOcrWorkerPromise = null;
+      }
       var images = __trCollectImages();
-      if(images.length === 0) return;
+      if(images.length === 0){
+        __trOcrPostDone(requestId, 0, 0);
+        return;
+      }
+      __trOcrJobs[requestId] = { expected: images.length, received: 0, lines: 0 };
       var pending = [];
       images.forEach(function(img){
         var key = __trOcrCacheKeyFor(img);
@@ -3013,6 +3104,8 @@ try{
   function __trReapply(){
     try{
       if(!__trEnabled) return;
+      /* PERF-SATSET: reset cache visibilitas untuk pass ini. */
+      try{ __trVisCache = (typeof WeakMap !== "undefined") ? new WeakMap() : null; }catch(e){ __trVisCache = null; }
       var fresh = [];
       var now = Date.now();
       function visitDoc(doc, prefix){
@@ -3100,7 +3193,7 @@ try{
         if(typeof e.data.requestId === "number") __trLastRequestId = e.data.requestId;
         var items = __trCollect();
         __trTotal = items.length;
-        var CHUNK = 100;
+        var CHUNK = 200;
         if(items.length === 0){
           try{ window.parent.postMessage({ type: "pijar-translate-collect", requestId: e.data.requestId, items: [], total: 0, done: 0 }, window.location.origin); }catch(err){}
         } else {
@@ -3109,8 +3202,37 @@ try{
           }
         }
         /* OCR (§12b): gambar terlihat di-OCR async (lazy-load worker);
-           hasilnya dikirim sebagai pijar-translate-ocr per gambar. */
-        try{ __trOcrKickoff(e.data.requestId); }catch(err){}
+           hasilnya dikirim sebagai pijar-translate-ocr per gambar.
+           PERF-SATSET: kickoff DITUNDA 1200 ms sesudah collect — muat
+           script + worker Tesseract (dan jalan DOM gambar + hashing
+           canvas) tidak boleh berebut CPU/jaringan dengan burst
+           fetch + apply terjemahan teks, yang harus terlihat dulu.
+           Toggle OFF dalam jeda itu membatalkan kickoff (lihat
+           "restore" di bawah). OCR manual ("collect-ocr") tetap
+           langsung tanpa tunda. */
+        try{
+          if(__trOcrKickTimer) window.clearTimeout(__trOcrKickTimer);
+          __trOcrKickTimer = window.setTimeout(function(){
+            __trOcrKickTimer = 0;
+            try{ __trOcrKickoff(e.data.requestId); }catch(err){}
+          }, 1200);
+        }catch(err){}
+      } else if(action === "collect-ocr"){
+        /* Tombol "Terjemah gambar (OCR)": OCR saja, tanpa collect teks.
+           manual=true: latch __trOcrFailed di-reset supaya tombol bisa
+           mencoba lagi sesudah worker sempat gagal dimuat. */
+        if(typeof e.data.requestId === "number") __trLastRequestId = e.data.requestId;
+        try{ __trOcrKickoff(e.data.requestId, true); }catch(err){}
+      } else if(action === "clear-ocr"){
+        /* Hapus overlay OCR SAJA (toggle OCR OFF) — teks halaman tidak
+           disentuh. Teruskan ke iframe bersarang seperti apply-ocr. */
+        try{ __trOcrClearOverlays(); }catch(err){}
+        try{
+          var frs3 = document.querySelectorAll ? document.querySelectorAll("iframe") : [];
+          for(var fi3 = 0; fi3 < frs3.length; fi3++){
+            try{ frs3[fi3].contentWindow.postMessage(e.data, window.location.origin); }catch(err3){}
+          }
+        }catch(err){}
       } else if(action === "apply"){
         __trApply(e.data.items);
       } else if(action === "apply-ocr"){
@@ -3127,6 +3249,10 @@ try{
           }
         }catch(err){}
       } else if(action === "restore"){
+        /* PERF-SATSET: batalkan kickoff OCR yang masih tertunda —
+           toggle OFF cepat tidak boleh menyalakan worker sesudah
+           teks dikembalikan. */
+        try{ if(__trOcrKickTimer){ window.clearTimeout(__trOcrKickTimer); __trOcrKickTimer = 0; } }catch(err){}
         __trRestore();
       }
     }catch(e){}
@@ -3143,7 +3269,7 @@ try{
       if(!e || e.origin !== window.location.origin) return;
       if(!e.data || typeof e.data.type !== "string") return;
       var t = e.data.type;
-      if(t !== "pijar-selection" && t !== "pijar-translate-collect" && t !== "pijar-translate-state" && t !== "pijar-translate-images" && t !== "pijar-translate-ocr") return;
+      if(t !== "pijar-selection" && t !== "pijar-translate-collect" && t !== "pijar-translate-state" && t !== "pijar-translate-images" && t !== "pijar-translate-ocr" && t !== "pijar-translate-ocr-error" && t !== "pijar-translate-ocr-done") return;
       var frames = document.querySelectorAll ? document.querySelectorAll("iframe") : [];
       for(var i = 0; i < frames.length; i++){
         try{

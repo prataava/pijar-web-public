@@ -776,6 +776,22 @@ body {
   background: #5f6368;
   flex-shrink: 0;
 }
+/* TANYA CHATGPT (Des 2026): gelembung kini 4 tombol — di layar HP
+   kecilkan tombol supaya satu baris tetap muat (max-width bubble
+   100vw-16px). */
+@media (max-width: 480px) {
+  .gsel-bubble {
+    padding: 3px 4px;
+    gap: 1px;
+  }
+  .gsel-btn {
+    padding: 5px 7px;
+    font-size: 12px;
+  }
+  .gsel-g {
+    font-size: 14px;
+  }
+}
 .gsheet {
   position: fixed;
   left: 0;
@@ -1120,5 +1136,611 @@ body {
   .addr-loading {
     transition: none;
     animation: none;
+  }
+}
+
+/* FILE-VAULT (Des 2026) — gaya popup "File Saya" (Simpanan File & Foto,
+   IndexedDB lokal, tanpa server). Layar upload PUTIH (permintaan user
+   21:23 WIB): modal #ffffff, teks #202124, abu #5f6368, aksen #1a73e8,
+   pola .overlay/.panel/.gsheet. Mode "Samar" hanya mengubah latar modal
+   (semi-transparan putih + blur) — teks tetap kontras penuh. */
+.fv-backdrop {
+  position: fixed;
+  inset: 0;
+  background: #00000080;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 72px 12px 12px;
+  animation: overlay-fade 0.18s ease;
+}
+.fv-modal {
+  width: min(560px, 100%);
+  max-height: 80dvh;
+  overflow: auto;
+  background: #ffffff;
+  border: 1px solid #dadce0;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px #0000002e;
+  padding: 16px;
+  color: #202124;
+  font-family: inherit;
+  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  animation: panel-in 0.22s ease;
+}
+.fv-modal-samar {
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.fv-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fv-title {
+  margin: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: #202124;
+}
+.fv-samar-btn {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border: 1px solid #dadce0;
+  border-radius: 999px;
+  background: transparent;
+  color: #5f6368;
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+.fv-samar-btn:hover {
+  background: #f1f3f4;
+  color: #202124;
+}
+.fv-samar-btn--active {
+  background: #e8f0fe;
+  border-color: #1a73e8;
+  color: #1a73e8;
+}
+.fv-close-btn {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #5f6368;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fv-close-btn:hover {
+  background: #f1f3f4;
+  color: #202124;
+}
+.fv-usage-text {
+  margin: 12px 0 6px;
+  font-size: 12px;
+  color: #5f6368;
+}
+.fv-usage-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: #e8eaed;
+  overflow: hidden;
+}
+.fv-usage-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #1a73e8;
+  transition: width 0.25s ease;
+}
+.fv-usage-fill--warn {
+  background: #d93025;
+}
+.fv-usage-warn {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #d93025;
+}
+.fv-actions {
+  display: flex;
+  gap: 8px;
+  margin: 16px 0 12px;
+}
+.fv-upload-btn {
+  padding: 9px 16px;
+  border: none;
+  border-radius: 8px;
+  background: #1a73e8;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.fv-upload-btn:hover:not(:disabled) {
+  background: #1765cc;
+}
+.fv-upload-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.fv-add-btn {
+  padding: 9px 16px;
+  border: 1px solid #dadce0;
+  border-radius: 8px;
+  background: transparent;
+  color: #1a73e8;
+  font-size: 14px;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.fv-add-btn:hover:not(:disabled) {
+  background: #e8f0fe;
+}
+.fv-add-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.fv-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.fv-error {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fce8e6;
+  color: #d93025;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.fv-notice {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #e8f0fe;
+  color: #1a73e8;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.fv-loading {
+  margin: 24px 0;
+  text-align: center;
+  font-size: 14px;
+  color: #5f6368;
+}
+.fv-empty {
+  padding: 32px 16px;
+  text-align: center;
+}
+.fv-empty-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #202124;
+}
+.fv-empty-text {
+  margin: 0 auto;
+  max-width: 340px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #5f6368;
+}
+.fv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
+}
+.fv-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #e8eaed;
+  border-radius: 12px;
+  background: #f8f9fa;
+  overflow: hidden;
+}
+.fv-card-main {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 0 10px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: #202124;
+  font-size: 14px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.fv-card-main:hover {
+  background: #f1f3f4;
+}
+.fv-thumb {
+  display: block;
+  width: 100%;
+  height: 110px;
+  object-fit: cover;
+  background: #e8eaed;
+}
+.fv-thumb-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 110px;
+  padding: 8px;
+  background: #e8eaed;
+  color: #5f6368;
+  font-size: 12px;
+  text-align: center;
+}
+.fv-file-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 110px;
+  background: #e8eaed;
+  color: #5f6368;
+}
+.fv-file-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #5f6368;
+}
+.fv-file-icon svg {
+  width: 40px;
+  height: 40px;
+}
+.fv-card-name {
+  display: block;
+  margin: 10px 10px 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #202124;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fv-card-meta {
+  display: block;
+  margin: 4px 10px 0;
+  font-size: 12px;
+  color: #5f6368;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fv-delete-btn {
+  margin: 0 8px 8px;
+  padding: 7px 10px;
+  border: 1px solid #dadce0;
+  border-radius: 8px;
+  background: transparent;
+  color: #5f6368;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.fv-delete-btn:hover {
+  background: #f1f3f4;
+  color: #202124;
+}
+.fv-delete-btn--confirm {
+  background: #fce8e6;
+  border-color: #d93025;
+  color: #d93025;
+}
+.fv-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid #e8eaed;
+}
+.fv-close-action {
+  padding: 9px 18px;
+  border: none;
+  border-radius: 8px;
+  background: #1a73e8;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.fv-close-action:hover {
+  background: #1765cc;
+}
+.fv-preview-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: #00000080;
+  animation: overlay-fade 0.18s ease;
+}
+.fv-preview-box {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(640px, 100%);
+  max-height: 85dvh;
+  /* Flex column + overflow hidden: bilah geser tetap di atas, isi dalam
+     .fv-preview-body yang di-scroll; gagang resize absolute di pojok. */
+  overflow: hidden;
+  /* Langsung transparan (permintaan user 21:32 WIB): latar putih
+     semi-transparan + blur, jadi halaman di belakang samar terlihat;
+     isi popup (gambar/teks/PDF) tetap penuh dan jelas. */
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid #dadce0;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px #0000002e;
+  padding: 12px;
+  color: #202124;
+  animation: panel-in 0.22s ease;
+  will-change: transform;
+}
+/* Bilah atas popup pratinjau: pegangan geser (cursor grab) + tombol aksi.
+   Anak flex pertama: selalu terlihat di atas, tidak ikut ter-scroll. */
+.fv-preview-dragbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -12px -12px 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #e8eaed;
+  border-radius: 12px 12px 0 0;
+  background: transparent;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* Wadah isi pratinjau: satu-satunya bagian yang di-scroll saat jendela
+   dikecilkan — gambar/teks/PDF di dalamnya tetap utuh. */
+.fv-preview-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+/* Isi tidak boleh terjepit flex saat wadah mengecil — wadah yang
+   di-scroll, bukan isinya yang dikecilkan. */
+.fv-preview-body > * {
+  flex-shrink: 0;
+}
+/* Gagang resize di pojok kanan-bawah box pratinjau. */
+.fv-preview-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  width: 22px;
+  height: 22px;
+  cursor: nwse-resize;
+  touch-action: none;
+  background-image: linear-gradient(
+    135deg,
+    transparent 0 45%,
+    #5f6368 45% 55%,
+    transparent 55% 65%,
+    #5f6368 65% 75%,
+    transparent 75% 100%
+  );
+  border-radius: 0 0 12px 0;
+}
+.fv-preview-dragbar:active {
+  cursor: grabbing;
+}
+.fv-preview-grip {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 10px;
+  background-image: radial-gradient(circle, #5f6368 1.2px, transparent 1.3px);
+  background-size: 6px 5px;
+  background-repeat: repeat;
+}
+.fv-preview-draghint {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: #5f6368;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fv-preview-hide {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border: 1px solid #dadce0;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #202124;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.fv-preview-hide:hover {
+  background: #f1f3f4;
+}
+.fv-preview-close {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border: 1px solid #dadce0;
+  border-radius: 50%;
+  background: #ffffff;
+  color: #202124;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fv-preview-close:hover {
+  background: #f1f3f4;
+}
+.fv-preview-img {
+  flex: 0 0 auto;
+  display: block;
+  width: 100%;
+  /* object-fit contain + max-height wadah: gambar selalu utuh dan tidak
+     terdistorsi, berapa pun ukuran jendelanya (wadah yang mengecil). */
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #f1f3f4;
+}
+.fv-preview-name {
+  margin: 10px 4px 0;
+  font-size: 13px;
+  color: #202124;
+  word-break: break-word;
+}
+/* Isi pratinjau file teks: blok teks monospace yang bisa di-scroll. */
+.fv-preview-text {
+  flex: 0 0 auto;
+  margin: 8px 0 0;
+  padding: 12px;
+  max-height: 100%;
+  overflow: auto;
+  border: 1px solid #e8eaed;
+  border-radius: 8px;
+  background: #f8f9fa;
+  color: #202124;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.fv-preview-loading {
+  margin: 32px 0;
+  text-align: center;
+  font-size: 14px;
+  color: #5f6368;
+}
+/* Pratinjau PDF: tampilkan dokumen di dalam popup. */
+.fv-preview-pdf {
+  flex: 0 0 auto;
+  display: block;
+  width: 100%;
+  height: 60dvh;
+  max-height: 100%;
+  border: 1px solid #e8eaed;
+  border-radius: 8px;
+  background: #f8f9fa;
+}
+/* Jenis file tanpa pratinjau: info + tombol unduh. */
+.fv-preview-info {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 32px 16px 8px;
+  text-align: center;
+  color: #5f6368;
+}
+.fv-preview-info-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #202124;
+}
+.fv-preview-meta {
+  margin: 0;
+  font-size: 12px;
+  color: #5f6368;
+}
+.fv-preview-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin: 12px 4px 0;
+}
+.fv-preview-download {
+  padding: 9px 18px;
+  border: none;
+  border-radius: 8px;
+  background: #1a73e8;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.fv-preview-download:hover {
+  background: #1765cc;
+}
+/* Petunjuk shortcut di item menu "File Saya" (menu utama tetap gelap). */
+.fv-menu-hint {
+  margin-left: auto;
+  padding-left: 16px;
+  font-size: 12px;
+  font-weight: 400;
+  color: #9aa0a6;
+  white-space: nowrap;
+}
+@media (max-width: 480px) {
+  /* Layar kecil: modal jadi sheet bawah yang rapi (pola .gsheet). */
+  .fv-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .fv-modal {
+    width: 100%;
+    max-height: 85dvh;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    box-shadow: 0 -8px 32px #00000080;
+    animation: gsheet-up 0.22s ease;
+  }
+  .fv-grid {
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  }
+  .fv-preview-overlay {
+    padding: 0;
+    align-items: flex-end;
+  }
+  .fv-preview-box {
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    animation: gsheet-up 0.22s ease;
   }
 }

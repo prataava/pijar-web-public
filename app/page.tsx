@@ -24,6 +24,9 @@ import {
   targetsEqual,
 } from "@/lib/prefetch";
 import { classifyPrefetch, isSafeToPrefetch } from "@/lib/prefetch-safety";
+/* FILE-VAULT: awal — import popup Simpanan File & Foto */
+import FileVault from "../components/file-vault";
+/* FILE-VAULT: akhir */
 
 const REAL_HOST = "siswa.pijarsekolah.id";
 const LOGIN_PATH = "/smaspergcikinijakarta/login";
@@ -629,6 +632,15 @@ function IconExpand() {
     </svg>
   );
 }
+/* FILE-VAULT: awal — ikon folder untuk item menu "File Saya" */
+function IconFolder() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z" />
+    </svg>
+  );
+}
+/* FILE-VAULT: akhir */
 
 /** Iframe URL for a navigation the PARENT initiates: the parent's
  *  desktop-mode choice travels as a query param the proxy strips before
@@ -682,6 +694,34 @@ export default function Page() {
   const [viewportHeight, setViewportHeight] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  /* FILE-VAULT: awal — state popup Simpanan File & Foto */
+  const [vaultOpen, setVaultOpen] = useState(false);
+  /* FILE-VAULT: akhir */
+
+  /* FILE-VAULT-SHORTCUT: Ctrl+Shift+F membuka/menutup popup "File Saya"
+     dengan cepat. Abaikan saat sedang mengetik di input/textarea/select
+     atau saat tombol diulang (repeat), supaya tidak mengganggu ketikan. */
+  useEffect(() => {
+    const onVaultKey = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || !e.shiftKey || e.key.toLowerCase() !== 'f') return;
+      if (e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setMenuOpen(false);
+      setVaultOpen((v) => !v);
+    };
+    window.addEventListener('keydown', onVaultKey);
+    return () => window.removeEventListener('keydown', onVaultKey);
+  }, []);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -765,7 +805,7 @@ export default function Page() {
     zeroStreak?: number;
     retriedEmpty?: boolean;
   } | null>(null);
-  // Akumulasi chunk collect (P0): shim mengirim per 100 item; parent
+  // Akumulasi chunk collect (P0): shim mengirim per 200 item; parent
   // TIDAK boleh membuang chunk ke-2 dst — diakumulasi per requestId
   // sampai done >= total baru runner jalan sekali.
   const trAccumRef = useRef<{
@@ -777,10 +817,33 @@ export default function Page() {
   // Teks asli yang sudah diterjemahkan per tab — dipakai re-collect
   // untuk membedakan teks BARU dari yang sudah dikenal.
   const trDoneTextsRef = useRef(new Map<string, Set<string>>());
+  // PERF-SATSET: teks yang SEDANG di-fetch runner (per tab tidak
+  // dibedakan — satu run aktif per tab; dibersihkan di finally
+  // runner). Collect-more observer yang mengirim teks ini diabaikan
+  // supaya tidak di-fetch dua kali; shim menerapkannya lewat
+  // reapply begitu hasil batch utama mendarat (__trByOriginal).
+  const trInflightTextsRef = useRef(new Set<string>());
   // Gambar yang teks OCR-nya sudah diterjemahkan + di-overlay per tab
   // (dedupe: recollect shim mengirim ulang hasil OCR dari cache).
   // Kunci: imageId shim ("img:<n>"); dibersihkan saat toggle OFF.
   const trOcrDoneRef = useRef(new Map<string, Set<string>>());
+  /** TERJEMAH GAMBAR (OCR) SAJA (Des 2026): toggle menu per tab,
+   *  IN-MEMORY seperti trPage — JANGAN masuk PersistedState.
+   *  enabled = tombol OCR manual menyala; suppressed = user mematikan
+   *  overlay OCR (saat terjemah halaman menyala pun overlay OCR mati).
+   *  Efektif menyala = !suppressed && (enabled || trPage.enabled). */
+  type TrOcrEntry = { enabled: boolean; suppressed: boolean };
+  const [trOcr, setTrOcr] = useState<Record<string, TrOcrEntry>>({});
+  const trOcrRef = useRef(trOcr);
+  useEffect(() => {
+    trOcrRef.current = trOcr;
+  }, [trOcr]);
+  // Collect OCR manual yang sedang ditunggu (collect-ocr -> done/error).
+  const trOcrPendingRef = useRef<{
+    tabId: string;
+    requestId: number;
+    quiet?: boolean;
+  } | null>(null);
   // Timer re-collect terjadwal pasca-apply + debounce re-collect
   // sesudah pijar-nav (navigasi SPA saat terjemah aktif).
   const trRecollectTimerRef = useRef<number | undefined>(undefined);
@@ -1345,9 +1408,10 @@ export default function Page() {
       const scale = iw > 0 ? fr.width / iw : 1;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const HALF_W = 170; // setengah lebar gelembung (~340px: 3 tombol
-      // "Cari di Google" + "Salin" + "Terjemah"); clamp di bawah tetap
-      // menjaga gelembung muat di layar HP (max-width CSS 100vw-16px).
+      const HALF_W = 200; // setengah lebar gelembung (~400px: 4 tombol
+      // "Cari di Google" + "Salin" + "Terjemah" + "ChatGPT"); clamp di
+      // bawah tetap menjaga gelembung muat di layar HP (max-width CSS
+      // 100vw-16px + tombol mengecil di layar <=480px).
       const H = 46;
       let cx: number;
       let y: number;
@@ -1398,9 +1462,7 @@ export default function Page() {
     },
     [hideSelBubble],
   );
-  const copySelection = useCallback(async () => {
-    const text = selBubbleRef.current?.text ?? "";
-    if (!text) return;
+  const copyText = useCallback(async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
     } catch {
@@ -1417,8 +1479,42 @@ export default function Page() {
       }
       document.body.removeChild(ta);
     }
+  }, []);
+  const copySelection = useCallback(async () => {
+    const text = selBubbleRef.current?.text ?? "";
+    if (!text) return;
+    await copyText(text);
     showToast("Disalin");
-  }, [showToast]);
+  }, [copyText, showToast]);
+  // TANYA CHATGPT (Des 2026): salin soal lalu buka ChatGPT di browser
+  // asli (window.open). Rute tab-dalam-web (/web/chatgpt.com) TERBUKTI
+  // tidak bisa dipakai: beranda ChatGPT memang tampil di frame (relay
+  // menghapus frame-ancestors), tapi kirim pesan tidak pernah jalan —
+  // 3x percobaan staging (klik tombol kirim, DOM click, Enter) tetap
+  // di beranda tanpa jawaban, dan modul octane-signal-bootstrap gagal
+  // dimuat lewat relay. ChatGPT juga tidak punya parameter URL pengisi
+  // prompt, dan iframe lintas-origin tidak bisa mengetik ke dalamnya —
+  // jadi soal sampai lewat clipboard + satu kali tempel oleh user.
+  const openChatGPT = useCallback(async () => {
+    const text = selBubbleRef.current?.text ?? "";
+    if (!text) return;
+    await copyText(text);
+    hideSelBubble();
+    // Hapus seleksi di iframe aktif supaya poll fallback 300 ms tidak
+    // memunculkan lagi gelembungnya (poll hanya mengatur, tidak pernah
+    // menghapus; shim mengirim pijar-selection kosong saat seleksi
+    // dibatalkan). Teks sudah disalin, jadi seleksi tidak lagi perlu.
+    try {
+      iframeRefs.current[activeIdRef.current]?.contentWindow
+        ?.getSelection?.()
+        ?.removeAllRanges();
+    } catch {
+      // Cross-origin / sedang unload — gelembung sudah disembunyikan
+      // di atas; abaikan.
+    }
+    window.open("https://chatgpt.com", "_blank", "noopener");
+    showToast("Soal disalin — tempel di ChatGPT");
+  }, [copyText, hideSelBubble, showToast]);
   // Salin hasil terjemahan seleksi dari sheet mode "translate"
   // (pola clipboard yang sama seperti copySelection di atas).
   const copyTranslation = useCallback(async () => {
@@ -1484,14 +1580,21 @@ export default function Page() {
   // TERJEMAH HALAMAN — komunikasi parent <-> shim (kontrak bersama
   // agen shim; shim mengimplementasi sisi lainnya):
   //   parent -> shim  {type:"pijar-translate", action:"collect"|"apply"|
-  //                    "apply-ocr"|"restore", requestId, items?}
+  //                    "apply-ocr"|"restore"|"collect-ocr"|"clear-ocr",
+  //                    requestId, items?}
+  //     "collect-ocr" = OCR gambar saja (tombol "Terjemah gambar (OCR)"),
+  //     tanpa collect teks; "clear-ocr" = hapus overlay OCR saja.
   //   shim -> parent  {type:"pijar-translate-collect", requestId,
   //                    items:[{id, text}], total, done, more?}
   //   shim -> parent  {type:"pijar-translate-state", enabled, done, total}
   //   shim -> parent  {type:"pijar-translate-images"|"pijar-translate-ocr",
   //                    requestId, ...} — OCR gambar, §12b shim.
+  //   shim -> parent  {type:"pijar-translate-ocr-done", requestId,
+  //                    images, lines} — satu jalan OCR selesai (termasuk
+  //                    0 gambar / 0 baris); {type:"pijar-translate-ocr-error",
+  //                    requestId, reason} — worker OCR gagal dimuat.
   // Id berupa string "prefix:n" (prefix = jalur frame; "0" dokumen
-  // ini). Shim mengirim collect per chunk 100 item — parent
+  // ini). Shim mengirim collect per chunk 200 item — parent
   // mengakumulasi sampai done >= total baru runner jalan sekali.
   // more:true = collect susulan observer (node baru). Parent yang
   // fetch /api/translate (JANGAN dari shim: prefix fetch shim tidak
@@ -1514,12 +1617,33 @@ export default function Page() {
     },
     [],
   );
+  const setTrOcrEntry = useCallback(
+    (tabId: string, patch: Partial<TrOcrEntry> | null) => {
+      setTrOcr((prev) => {
+        if (patch === null) {
+          if (!prev[tabId]) return prev;
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        }
+        const cur = prev[tabId] ?? { enabled: false, suppressed: false };
+        return { ...prev, [tabId]: { ...cur, ...patch } };
+      });
+    },
+    [],
+  );
   const sendTranslateCommand = useCallback(
     (
       frame: HTMLIFrameElement | null,
       msg: {
         type: "pijar-translate";
-        action: "collect" | "apply" | "apply-ocr" | "restore";
+        action:
+          | "collect"
+          | "apply"
+          | "apply-ocr"
+          | "restore"
+          | "collect-ocr"
+          | "clear-ocr";
         requestId: number;
         items?: { id: string; translated: string }[];
         // apply-ocr (§12b): terjemahan per baris OCR untuk satu gambar.
@@ -1588,6 +1712,48 @@ export default function Page() {
     },
     [sendTranslateCommand, setTrPageEntry, showToast],
   );
+  // TERJEMAH GAMBAR (OCR) SAJA: pemicu on-demand ke shim (action
+  // "collect-ocr") — TANPA collect teks halaman. Timeout 45 dtk:
+  // worker lazy-load ~0,6–3 dtk, maks 25 dtk + OCR per gambar; bila
+  // shim tidak menjawab (worker gagal / dokumen lama), matikan lagi
+  // tombol OCR tab itu + toast supaya bisa dicoba ulang — jangan
+  // gantung di "Menerjemahkan gambar…". quiet = jalan latar (mis.
+  // re-kick pasca-restore / onLoad): tanpa toast gagal.
+  const requestOcrCollect = useCallback(
+    (
+      tabId: string,
+      frame: HTMLIFrameElement | null,
+      opts?: { quiet?: boolean },
+    ) => {
+      if (!frame) return;
+      const requestId = ++trRequestIdRef.current;
+      trOcrPendingRef.current = {
+        tabId,
+        requestId,
+        quiet: opts?.quiet,
+      };
+      sendTranslateCommand(frame, {
+        type: "pijar-translate",
+        action: "collect-ocr",
+        requestId,
+      });
+      window.setTimeout(() => {
+        const pending = trOcrPendingRef.current;
+        if (
+          !pending ||
+          pending.requestId !== requestId ||
+          pending.tabId !== tabId
+        )
+          return;
+        trOcrPendingRef.current = null;
+        if (!pending.quiet) {
+          setTrOcrEntry(tabId, { enabled: false });
+          showToast("OCR gagal dimuat — coba lagi");
+        }
+      }, 45000);
+    },
+    [sendTranslateCommand, setTrOcrEntry, showToast],
+  );
   // Re-collect terjadwal pasca-apply (P0): +2 dtk, berhenti sesudah 2
   // collect berturut-turut tanpa teks baru (zeroStreak dihitung di
   // handler collect). Dipanggil sesudah runner selesai.
@@ -1609,12 +1775,32 @@ export default function Page() {
     },
     [requestPageTranslateCollect],
   );
-  // Runner batch: collect -> POST /api/translate per batch -> apply.
-  // Batch di bawah plafon API (maks 50 item / 8.000 karakter): 20 item
-  // / 5.000 karakter — server menerjemahkan item berurutan (+150 ms
-  // antar item), jadi batch kecil = progres lebih cepat terlihat.
+  // Runner batch PARALEL + progresif (PERF-SATSET, Des 2026):
+  // collect -> POST /api/translate per batch -> apply per batch.
+  // Server menerjemahkan item BERURUTAN di dalam satu request
+  // (+150 ms antar item + 1 fetch gtx per item — lihat route.ts),
+  // jadi batch sekuensial 20 item = ~20x latensi per item sebelum
+  // teks PERTAMA terlihat, dan total = jumlah batch x itu.
+  // Yang diubah (hasil terjemahan sama, API sama, tanpa ubah route):
+  //  - batch PERTAMA kecil (5 teks unik) -> teks pertama terlihat
+  //    sesudah ~5x latensi per item, bukan ~20x;
+  //  - sisa teks dalam batch 50 item / 8.000 karakter (plafon API)
+  //    dengan 4 fetch berjalan BERSAMAAN — total ~4x lebih cepat;
+  //  - tiap batch diterapkan begitu fetch-nya kembali (progresif;
+  //    urutan apply boleh tidak berurutan — apply bersifat per-id);
+  //  - teks yang SAMA hanya di-fetch sekali (dedupe per teks), lalu
+  //    dipetakan ke semua id yang memakainya;
+  //  - teks yang sedang di-fetch didaftarkan di trInflightTextsRef
+  //    supaya collect-more observer tidak me-fetch ulang teks yang
+  //    sudah dalam perjalanan (duplikasi baseline: 331 item di-fetch
+  //    untuk 151 node di g-many).
   // Item >500 karakter tidak bisa lewat API (400 untuk satu request)
   // -> diterapkan apa adanya (teks asli, tanpa ubah halaman).
+  // Gagal: batch pertama gagal (sesudah 1 retry) -> perilaku lama:
+  // restore total + matikan mode + toast gagal. Batch susulan gagal
+  // -> teksnya dibiarkan asli, terjemahan yang sudah diterapkan
+  // dipertahankan, toast jujur di akhir ("Sebagian teks gagal…").
+  // followUp (teks baru) yang gagal -> diam seperti sebelumnya.
   const runPageTranslate = useCallback(
     async (
       tabId: string,
@@ -1629,147 +1815,240 @@ export default function Page() {
       const isStale = () =>
         trGenRef.current !== gen ||
         trPageRef.current[tabId]?.enabled !== true;
-      const BATCH_ITEMS = 20;
-      const BATCH_CHARS = 5000;
+      const FIRST_BATCH_ITEMS = 5;
+      const BULK_BATCH_ITEMS = 50;
+      const BULK_BATCH_CHARS = 8000;
+      const CONCURRENCY = 4;
+      type TranslateBatchJson = {
+        status?: string;
+        translations?: {
+          original?: unknown;
+          translated?: unknown;
+          failed?: unknown;
+        }[];
+        message?: string;
+      };
+      // Dedupe per teks (urutan kemunculan pertama dipertahankan).
+      type Uniq = { text: string; ids: string[] };
+      const uniq: Uniq[] = [];
+      const uniqByText = new Map<string, Uniq>();
+      for (const it of items) {
+        let u = uniqByText.get(it.text);
+        if (!u) {
+          u = { text: it.text, ids: [] };
+          uniqByText.set(it.text, u);
+          uniq.push(u);
+        }
+        u.ids.push(it.id);
+      }
       let done = done0;
-      let start = 0;
-      while (start < items.length) {
-        if (isStale()) return;
-        // Potong batch juga di batas karakter.
-        const batch: { id: string; text: string }[] = [];
-        let chars = 0;
-        while (start < items.length && batch.length < BATCH_ITEMS) {
-          const len = items[start].text.length;
-          if (batch.length > 0 && chars + len > BATCH_CHARS) break;
-          batch.push(items[start]);
-          chars += len;
-          start++;
+      let failedItems = 0;
+      const translatedById = new Map<string, string>();
+      // Tanpa fetch: teks >500 karakter (apa adanya) + teks yang sudah
+      // ada di cache klien. Keduanya ikut apply pertama.
+      const preTranslated: Uniq[] = [];
+      const toFetch: Uniq[] = [];
+      for (const u of uniq) {
+        if (u.text.length > 500) {
+          for (const id of u.ids) translatedById.set(id, u.text);
+          preTranslated.push(u);
+          continue;
         }
-        const translatedById = new Map<string, string>();
-        const toFetch: { id: string; text: string }[] = [];
-        for (const it of batch) {
-          if (it.text.length > 500) {
-            translatedById.set(it.id, it.text);
-            continue;
-          }
-          const cached = trCacheRef.current.get(it.text);
-          if (cached !== undefined) translatedById.set(it.id, cached);
-          else toFetch.push(it);
+        const cached = trCacheRef.current.get(u.text);
+        if (cached !== undefined) {
+          for (const id of u.ids) translatedById.set(id, cached);
+          preTranslated.push(u);
+        } else {
+          toFetch.push(u);
         }
-        if (toFetch.length > 0) {
-          type TranslateBatchJson = {
-            status?: string;
-            translations?: {
-              original?: unknown;
-              translated?: unknown;
-              failed?: unknown;
-            }[];
-            message?: string;
-          };
-          // P2: batch yang gagal di-retry 1x (jeda 800 ms) sebelum
-          // halaman di-restore total — kegagalan sesaat (429/putus)
-          // tidak langsung membatalkan seluruh terjemahan.
-          let json: TranslateBatchJson | null = null;
-          for (let attempt = 0; attempt < 2; attempt++) {
-            if (attempt > 0) {
-              await new Promise((r) => window.setTimeout(r, 800));
-              if (isStale()) return;
-            }
-            let attemptJson: TranslateBatchJson | null = null;
-            try {
-              const res = await fetch("/api/translate", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  texts: toFetch.map((t) => t.text),
-                  target: "id",
-                }),
-              });
-              attemptJson = (await res.json().catch(
-                () => null,
-              )) as TranslateBatchJson | null;
-            } catch {
-              attemptJson = null;
-            }
-            if (isStale()) return;
-            const valid =
-              attemptJson &&
-              (attemptJson.status === "ok" ||
-                attemptJson.status === "partial") &&
-              Array.isArray(attemptJson.translations);
-            if (valid) {
-              json = attemptJson;
-              break;
-            }
-            json = null;
-          }
-          if (isStale()) return;
-          // Narrowing langsung di sini (bukan lewat boolean `ok`):
-          // sesudah cabang gagal, `translations` pasti array.
-          const translations =
-            json &&
-            (json.status === "ok" || json.status === "partial") &&
-            Array.isArray(json.translations)
-              ? json.translations
-              : null;
-          if (!translations) {
-            // Batch susulan (teks baru) yang gagal: JANGAN restore
-            // total — halaman yang sudah diterjemahkan tetap, teks
-            // baru dibiarkan aslinya.
-            if (opts?.followUp) return;
-            // Gagal total pada batch ini -> JANGAN ubah halaman:
-            // kembalikan teks yang sudah sempat diterapkan (restore
-            // = kembali ke teks asli), matikan mode terjemah.
-            sendTranslateCommand(frame, {
-              type: "pijar-translate",
-              action: "restore",
-              requestId,
-            });
-            setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
-            trDoneTextsRef.current.delete(tabId);
-            showToast("Terjemahan gagal — halaman tidak diubah");
-            return;
-          }
-          const byOriginal = new Map<string, string>();
-          for (const tr of translations) {
-            if (
-              tr &&
-              typeof tr.original === "string" &&
-              typeof tr.translated === "string"
-            ) {
-              byOriginal.set(tr.original, tr.translated);
-              if (tr.failed !== true)
-                trCacheRef.current.set(tr.original, tr.translated);
-            }
-          }
-          for (const it of toFetch)
-            translatedById.set(it.id, byOriginal.get(it.text) ?? it.text);
-        }
-        if (isStale()) return;
-        sendTranslateCommand(frame, {
-          type: "pijar-translate",
-          action: "apply",
-          requestId,
-          items: batch.map((it) => ({
-            id: it.id,
-            translated: translatedById.get(it.id) ?? it.text,
-          })),
-        });
-        // Catat teks yang sudah diterjemahkan (untuk re-collect:
-        // membedakan teks baru dari yang sudah dikenal).
+      }
+      const markKnown = (batch: Uniq[]) => {
         let known = trDoneTextsRef.current.get(tabId);
         if (!known) {
           known = new Set<string>();
           trDoneTextsRef.current.set(tabId, known);
         }
-        for (const it of batch) known.add(it.text);
-        done += batch.length;
+        for (const u of batch) known.add(u.text);
+      };
+      const applyUniq = (batch: Uniq[], byText: Map<string, string>) => {
+        if (isStale()) return;
+        const applyItems: { id: string; translated: string }[] = [];
+        for (const u of batch) {
+          const tr = byText.get(u.text) ?? u.text;
+          for (const id of u.ids) {
+            translatedById.set(id, tr);
+            applyItems.push({ id, translated: tr });
+          }
+        }
+        if (applyItems.length === 0) return;
+        sendTranslateCommand(frame, {
+          type: "pijar-translate",
+          action: "apply",
+          requestId,
+          items: applyItems,
+        });
+        markKnown(batch);
+        done += applyItems.length;
         setTrPageEntry(tabId, { done, total });
         if (total >= 20 && !opts?.quiet)
           showToast(`Menerjemahkan… ${done}/${total}`);
+      };
+      // Satu batch -> POST /api/translate (retry 1x, jeda 800 ms).
+      // null = gagal total (bukan stale — pemanggil cek isStale).
+      const fetchBatch = async (
+        batch: Uniq[],
+      ): Promise<Map<string, string> | null> => {
+        let json: TranslateBatchJson | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) {
+            await new Promise((r) => window.setTimeout(r, 800));
+            if (isStale()) return null;
+          }
+          let attemptJson: TranslateBatchJson | null = null;
+          try {
+            const res = await fetch("/api/translate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                texts: batch.map((u) => u.text),
+                target: "id",
+              }),
+            });
+            attemptJson = (await res.json().catch(
+              () => null,
+            )) as TranslateBatchJson | null;
+          } catch {
+            attemptJson = null;
+          }
+          if (isStale()) return null;
+          const valid =
+            attemptJson &&
+            (attemptJson.status === "ok" ||
+              attemptJson.status === "partial") &&
+            Array.isArray(attemptJson.translations);
+          if (valid) {
+            json = attemptJson;
+            break;
+          }
+          json = null;
+        }
+        if (isStale()) return null;
+        const translations =
+          json &&
+          (json.status === "ok" || json.status === "partial") &&
+          Array.isArray(json.translations)
+            ? json.translations
+            : null;
+        if (!translations) return null;
+        const byText = new Map<string, string>();
+        for (const tr of translations) {
+          if (
+            tr &&
+            typeof tr.original === "string" &&
+            typeof tr.translated === "string"
+          ) {
+            byText.set(tr.original, tr.translated);
+            if (tr.failed !== true)
+              trCacheRef.current.set(tr.original, tr.translated);
+          }
+        }
+        for (const u of batch)
+          if (!byText.has(u.text)) byText.set(u.text, u.text);
+        return byText;
+      };
+      // Daftarkan teks in-flight (anti-duplikasi collect-more).
+      const inflight = trInflightTextsRef.current;
+      for (const u of toFetch) inflight.add(u.text);
+      try {
+        // Semua sudah tanpa fetch (cache / >500 karakter): satu apply.
+        if (toFetch.length === 0) {
+          if (isStale()) return;
+          applyUniq(preTranslated, translatedById);
+          if (isStale()) return;
+          if (!opts?.quiet) showToast("Halaman diterjemahkan");
+          return;
+        }
+        // 1. Batch pertama (kecil): gagal di sini = gagal total,
+        //    perilaku lama (restore + matikan mode), KECUALI followUp.
+        const first = toFetch.slice(0, FIRST_BATCH_ITEMS);
+        const rest = toFetch.slice(FIRST_BATCH_ITEMS);
+        const firstByText = await fetchBatch(first);
+        if (isStale()) return;
+        if (!firstByText) {
+          if (opts?.followUp) return;
+          sendTranslateCommand(frame, {
+            type: "pijar-translate",
+            action: "restore",
+            requestId,
+          });
+          setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
+          trDoneTextsRef.current.delete(tabId);
+          showToast("Terjemahan gagal — halaman tidak diubah");
+          return;
+        }
+        // Gabungkan hasil batch pertama + yang tanpa fetch ke satu
+        // peta teks -> terjemahan, lalu apply sekali.
+        const combined = new Map<string, string>(firstByText);
+        for (const u of preTranslated)
+          combined.set(
+            u.text,
+            translatedById.get(u.ids[0] ?? "") ?? u.text,
+          );
+        applyUniq([...preTranslated, ...first], combined);
+        if (isStale()) return;
+        // 2. Sisa: batch plafon API, 4 fetch bersamaan, apply progresif.
+        const batches: Uniq[][] = [];
+        let start = 0;
+        while (start < rest.length) {
+          const batch: Uniq[] = [];
+          let chars = 0;
+          while (start < rest.length && batch.length < BULK_BATCH_ITEMS) {
+            const len = rest[start].text.length;
+            if (batch.length > 0 && chars + len > BULK_BATCH_CHARS) break;
+            batch.push(rest[start]);
+            chars += len;
+            start++;
+          }
+          batches.push(batch);
+        }
+        let next = 0;
+        let stopScheduling = false;
+        const workers = Array.from(
+          { length: Math.min(CONCURRENCY, batches.length) },
+          async () => {
+            while (true) {
+              if (isStale() || stopScheduling) return;
+              const idx = next++;
+              if (idx >= batches.length) return;
+              const batch = batches[idx];
+              const byText = await fetchBatch(batch);
+              if (isStale()) return;
+              if (!byText) {
+                failedItems += batch.reduce(
+                  (n, u) => n + u.ids.length,
+                  0,
+                );
+                // followUp gagal -> setop penjadwalan (perilaku lama:
+                // runner susulan berhenti di batch gagal pertama).
+                if (opts?.followUp) stopScheduling = true;
+                continue;
+              }
+              applyUniq(batch, byText);
+            }
+          },
+        );
+        await Promise.all(workers);
+        if (isStale()) return;
+        if (!opts?.quiet) {
+          if (failedItems > 0 && !opts?.followUp)
+            showToast(
+              `Sebagian teks gagal diterjemahkan — ${failedItems} teks dibiarkan aslinya`,
+            );
+          else if (!opts?.followUp) showToast("Halaman diterjemahkan");
+        }
+      } finally {
+        for (const u of toFetch) inflight.delete(u.text);
       }
-      if (isStale()) return;
-      if (!opts?.quiet) showToast("Halaman diterjemahkan");
     },
     [sendTranslateCommand, setTrPageEntry, showToast],
   );
@@ -1797,7 +2076,17 @@ export default function Page() {
       }[],
     ) => {
       if (!frame) return;
-      if (trPageRef.current[tabId]?.enabled !== true) return;
+      // Diterima bila: collect-ocr manual yang masih ditunggu
+      // (requestId cocok), tombol OCR manual menyala, atau terjemah
+      // halaman menyala dan overlay OCR tidak sedang disupresi tombol OCR.
+      const manualPending =
+        trOcrPendingRef.current?.tabId === tabId &&
+        trOcrPendingRef.current.requestId === requestId;
+      const manualOn = trOcrRef.current[tabId]?.enabled === true;
+      const pageOk =
+        trPageRef.current[tabId]?.enabled === true &&
+        trOcrRef.current[tabId]?.suppressed !== true;
+      if (!manualPending && !manualOn && !pageOk) return;
       if (trOcrDoneRef.current.get(tabId)?.has(imageId)) return;
       const texts = lines
         .map((l) => l.text)
@@ -1846,7 +2135,17 @@ export default function Page() {
           // Gagal total -> gambar dilewati diam-diam (di bawah).
         }
       }
-      if (trPageRef.current[tabId]?.enabled !== true) return;
+      // Re-validasi sesudah fetch (mode bisa dimatikan saat fetch jalan):
+      // kondisi yang sama seperti di atas — manual pending / manual on /
+      // halaman on tanpa supresi.
+      const stillManualPending =
+        trOcrPendingRef.current?.tabId === tabId &&
+        trOcrPendingRef.current.requestId === requestId;
+      const stillManualOn = trOcrRef.current[tabId]?.enabled === true;
+      const stillPageOk =
+        trPageRef.current[tabId]?.enabled === true &&
+        trOcrRef.current[tabId]?.suppressed !== true;
+      if (!stillManualPending && !stillManualOn && !stillPageOk) return;
       const outLines = lines
         .filter((l) => translatedByText.has(l.text))
         .map((l) => ({
@@ -1898,16 +2197,63 @@ export default function Page() {
       });
       setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
       showToast("Terjemahan dimatikan — teks asli dikembalikan");
+      // OCR manual tetap menyala: restore ikut menghapus overlay OCR —
+      // jalankan lagi OCR saja (diam-diam) supaya overlay kembali
+      // tanpa teks halaman.
+      if (trOcrRef.current[tabId]?.enabled === true) {
+        requestOcrCollect(tabId, frame, { quiet: true });
+      }
+      // Supresi OCR direset: aktivasi terjemah halaman berikutnya
+      // mengikutkan OCR lagi seperti semula.
+      setTrOcrEntry(tabId, { suppressed: false });
       return;
     }
+    setTrOcrEntry(tabId, { suppressed: false });
     setTrPageEntry(tabId, { enabled: true, done: 0, total: 0 });
     showToast("Menerjemahkan halaman…");
     requestPageTranslateCollect(tabId, frame);
   }, [
     hideSelBubble,
+    requestOcrCollect,
     requestPageTranslateCollect,
     sendTranslateCommand,
+    setTrOcrEntry,
     setTrPageEntry,
+    showToast,
+  ]);
+
+  // Toggle menu "Terjemah gambar (OCR)" (per tab aktif). Menyala =
+  // overlay OCR tampil — entah dari tombol ini (OCR saja) atau dari
+  // "Terjemah halaman" yang menyala. Mati = hapus overlay OCR SAJA
+  // (action "clear-ocr"); teks halaman TIDAK di-restore.
+  const toggleOcrTranslate = useCallback(() => {
+    const tabId = activeIdRef.current;
+    const frame = iframeRefs.current[tabId] ?? null;
+    const entry = trOcrRef.current[tabId];
+    const pageOn = trPageRef.current[tabId]?.enabled === true;
+    const effectiveOn =
+      entry?.suppressed !== true && (entry?.enabled === true || pageOn);
+    hideSelBubble();
+    if (effectiveOn) {
+      trOcrPendingRef.current = null;
+      trOcrDoneRef.current.delete(tabId);
+      setTrOcrEntry(tabId, { enabled: false, suppressed: true });
+      sendTranslateCommand(frame, {
+        type: "pijar-translate",
+        action: "clear-ocr",
+        requestId: ++trRequestIdRef.current,
+      });
+      showToast("Terjemahan gambar dimatikan");
+      return;
+    }
+    setTrOcrEntry(tabId, { enabled: true, suppressed: false });
+    showToast("Menerjemahkan gambar…");
+    requestOcrCollect(tabId, frame);
+  }, [
+    hideSelBubble,
+    requestOcrCollect,
+    sendTranslateCommand,
+    setTrOcrEntry,
     showToast,
   ]);
 
@@ -2309,11 +2655,24 @@ export default function Page() {
           if (trPendingRef.current?.tabId === senderId) return;
           if (!trPageRef.current[senderId]?.enabled) return;
           if (items.length === 0) return;
+          // PERF-SATSET: buang teks yang sudah dikenal tab ini atau
+          // sedang di-fetch runner utama — tanpa ini observer
+          // me-fetch ulang batch yang masih dalam perjalanan
+          // (baseline g-many: 331 item di-fetch untuk 151 node).
+          // Teks in-flight tetap sampai ke node barunya lewat
+          // reapply shim (__trByOriginal) sesudah apply utama.
+          const knownMore = trDoneTextsRef.current.get(senderId);
+          const freshMore = items.filter(
+            (it) =>
+              !knownMore?.has(it.text) &&
+              !trInflightTextsRef.current.has(it.text),
+          );
+          if (freshMore.length === 0) return;
           setTrPageEntry(senderId, { total });
           void runPageTranslate(
             senderId,
             typeof d.requestId === "number" ? d.requestId : 0,
-            items,
+            freshMore,
             total,
             done,
             { quiet: true, followUp: true },
@@ -2330,7 +2689,7 @@ export default function Page() {
           pending.requestId !== d.requestId
         )
           return;
-        // P0 — akumulasi chunk: shim mengirim per 100 item; kumpulkan
+        // P0 — akumulasi chunk: shim mengirim per 200 item; kumpulkan
         // semua chunk sampai done >= total, baru runner jalan sekali.
         // (Sebelumnya chunk pertama langsung men-set pending null dan
         // chunk sisanya dibuang — halaman >100 node hanya menerjemahkan
@@ -2417,7 +2776,11 @@ export default function Page() {
         // sedang memuat worker OCR (lazy-load, ~0,6–3 dtk). Hanya
         // tab aktif + mode terjemah yang masih menyala.
         if (senderId !== activeIdRef.current) return;
-        if (!trPageRef.current[senderId]?.enabled) return;
+        if (
+          trPageRef.current[senderId]?.enabled !== true &&
+          trOcrRef.current[senderId]?.enabled !== true
+        )
+          return;
         const d = data as { images?: unknown };
         if (Array.isArray(d.images) && d.images.length > 0)
           showToast("Memuat OCR…");
@@ -2428,7 +2791,17 @@ export default function Page() {
         // bbox). Terjemahkan barisnya, kirim balik ke shim pengirim
         // (senderFrame — shim itulah yang memegang overlay gambar).
         if (senderId !== activeIdRef.current) return;
-        if (!trPageRef.current[senderId]?.enabled) return;
+        // Jalur manual (collect-ocr): requestId cocok dengan yang
+        // ditunggu. Jalur halaman: terjemah menyala + OCR tidak disupresi.
+        const dPre = data as { requestId?: unknown };
+        const manualOcr =
+          trOcrPendingRef.current?.tabId === senderId &&
+          typeof dPre.requestId === "number" &&
+          trOcrPendingRef.current.requestId === dPre.requestId;
+        const pageOcr =
+          trPageRef.current[senderId]?.enabled === true &&
+          trOcrRef.current[senderId]?.suppressed !== true;
+        if (!manualOcr && !pageOcr) return;
         const d = data as {
           requestId?: unknown;
           imageId?: unknown;
@@ -2470,6 +2843,45 @@ export default function Page() {
           d.imageId,
           lines,
         );
+        return;
+      }
+      if (data.type === "pijar-translate-ocr-error") {
+        // Umpan balik jujur jalur manual: worker OCR gagal dimuat.
+        // Hanya untuk collect-ocr yang sedang ditunggu (requestId cocok);
+        // error dari jalur "Terjemah halaman" tetap diam seperti semula.
+        // Tombol dimatikan supaya bisa dicoba ulang (shim mereset latch).
+        const p = trOcrPendingRef.current;
+        if (!p || p.tabId !== senderId) return;
+        const d = data as { requestId?: unknown };
+        if (typeof d.requestId === "number" && d.requestId !== p.requestId)
+          return;
+        trOcrPendingRef.current = null;
+        if (!p.quiet) {
+          setTrOcrEntry(senderId, { enabled: false });
+          showToast("OCR gagal dimuat — coba lagi");
+        }
+        return;
+      }
+      if (data.type === "pijar-translate-ocr-done") {
+        // Ringkasan satu jalan OCR (shim): berapa gambar + baris.
+        // Hanya untuk collect-ocr manual yang ditunggu. lines > 0:
+        // runOcrTranslate yang memberi toast sukses saat overlay ditempel.
+        const p = trOcrPendingRef.current;
+        if (!p || p.tabId !== senderId) return;
+        const d = data as {
+          requestId?: unknown;
+          images?: unknown;
+          lines?: unknown;
+        };
+        if (typeof d.requestId === "number" && d.requestId !== p.requestId)
+          return;
+        trOcrPendingRef.current = null;
+        if (p.quiet) return;
+        const images = typeof d.images === "number" ? d.images : 0;
+        const lines = typeof d.lines === "number" ? d.lines : 0;
+        if (images === 0) showToast("Tidak ada gambar di halaman ini");
+        else if (lines === 0)
+          showToast("Tidak ada teks terdeteksi di gambar");
         return;
       }
       if (data.type === "pijar-selection") {
@@ -3661,6 +4073,14 @@ export default function Page() {
                     setTrPageEntry(tab.id, { done: 0, total: 0 });
                     requestPageTranslateCollect(tab.id, frame);
                   }
+                  // TERJEMAH GAMBAR (OCR): dokumen baru kehilangan overlay
+                  // shim; bila tombol OCR manual menyala, jalankan lagi
+                  // OCR saja (diam-diam). Dedupe parent dibersihkan supaya
+                  // hasil cache shim tidak dibuang sebagai "sudah".
+                  if (trOcrRef.current[tab.id]?.enabled === true) {
+                    trOcrDoneRef.current.delete(tab.id);
+                    requestOcrCollect(tab.id, frame, { quiet: true });
+                  }
                   // (a) di atas: navigasi penuh tersinkron saat commit.
                   syncTabFromFrame(tab.id, frame);
                   // INSTANT-PAINT: load pertama untuk kunci ini hanya
@@ -3789,7 +4209,6 @@ export default function Page() {
                 </button>
               </div>
             ))}
-            <div className="menu-sep" />
             <button className="menu-item" type="button" onClick={openNewTab}>
               <IconPlus /> Tab baru
             </button>
@@ -3905,7 +4324,53 @@ export default function Page() {
                 {trPage[activeTab.id]?.enabled ? "✓" : ""}
               </span>
             </button>
+            <button
+              className="menu-item"
+              type="button"
+              aria-pressed={
+                trOcr[activeTab.id]?.suppressed !== true &&
+                (trOcr[activeTab.id]?.enabled === true ||
+                  trPage[activeTab.id]?.enabled === true)
+              }
+              data-testid="translate-ocr-toggle"
+              onClick={() => {
+                toggleOcrTranslate();
+                setMenuOpen(false);
+              }}
+            >
+              <IconTranslate /> Terjemah gambar (OCR)
+              <span
+                className={`menu-check${
+                  trOcr[activeTab.id]?.suppressed !== true &&
+                  (trOcr[activeTab.id]?.enabled === true ||
+                    trPage[activeTab.id]?.enabled === true)
+                    ? " checked"
+                    : ""
+                }`}
+                aria-hidden="true"
+              >
+                {trOcr[activeTab.id]?.suppressed !== true &&
+                (trOcr[activeTab.id]?.enabled === true ||
+                  trPage[activeTab.id]?.enabled === true)
+                  ? "✓"
+                  : ""}
+              </span>
+            </button>
             <div className="menu-sep" />
+            {/* FILE-VAULT: awal — item menu "File Saya" (sesudah separator
+                item "Terjemah halaman", tidak menyentuh item/logika OCR) */}
+            <button
+              className="menu-item"
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                setVaultOpen(true);
+              }}
+            >
+              <IconFolder /> File Saya
+              <span className="fv-menu-hint">Ctrl+Shift+F</span>
+            </button>
+            {/* FILE-VAULT: akhir */}
             <button className="menu-item" type="button" onClick={copyAddress}>
               <IconCopy /> Salin alamat
             </button>
@@ -3937,12 +4402,19 @@ export default function Page() {
         </div>
       )}
 
+      {/* FILE-VAULT: awal — popup Simpanan File & Foto (komponen
+          mengembalikan null saat tertutup, jadi aman dirender di sini) */}
+      <FileVault open={vaultOpen} onClose={() => setVaultOpen(false)} />
+      {/* FILE-VAULT: akhir */}
+
       {/* GOOGLE SELECTION-SEARCH — gelembung di dekat seleksi (seperti
           long-press di Chrome asli, lihat video referensi): "G Cari di
           Google" membuka bottom sheet, "Salin" menyalin teks terseleksi,
           "Terjemah" membuka sheet yang sama dalam mode terjemahan
-          (POST /api/translate). Diposisikan fixed dari placeSelBubble
-          (sudah di-clamp). */}
+          (POST /api/translate), "ChatGPT" menyalin soal lalu membuka
+          ChatGPT di browser asli (tab-dalam-web terbukti tidak bisa
+          kirim pesan — lihat openChatGPT). Diposisikan fixed dari
+          placeSelBubble (sudah di-clamp). */}
       {selBubble && !gsheet && (
         <div
           className="gsel-bubble"
@@ -3980,6 +4452,15 @@ export default function Page() {
             onClick={() => openTranslateSelection(selBubble.text)}
           >
             Terjemah
+          </button>
+          <span className="gsel-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className="gsel-btn"
+            data-testid="gsel-chatgpt"
+            onClick={openChatGPT}
+          >
+            ChatGPT
           </button>
         </div>
       )}
