@@ -21,6 +21,31 @@ const nextConfig: NextConfig = {
           },
         ],
       },
+      {
+        // Static brand assets, no user data: revalidating them on every
+        // fresh visit (Next's default `public, max-age=0`) buys nothing.
+        // 1 day + SWR; a rebrand would take at most a day to propagate.
+        // RECONCILE: retargeted from /favicon.svg (INSTANT-REBASE) back
+        // to the rebrand assets, as BATCH-2 MERGE originally had them —
+        // both files now exist in public/.
+        source: "/favicon.ico",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=86400, stale-while-revalidate=86400",
+          },
+        ],
+      },
+      {
+        // Same cache rule for the toolbar brand logo (see above).
+        source: "/pijar-logo.png",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=86400, stale-while-revalidate=86400",
+          },
+        ],
+      },
     ];
   },
   // R6 (PERF-BASELINE.md): accept trailing-slash URLs as-is instead of

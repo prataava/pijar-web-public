@@ -1,0 +1,222 @@
+{
+  "base": "http://localhost:3150",
+  "at": "2026-12-01T15:44:25.071Z",
+  "repo": "/home/hatch/workspace/pijar-instant-measure",
+  "paths": {
+    "a_initialLogin": {
+      "cold": {
+        "runs": [
+          9983,
+          8981,
+          7123
+        ],
+        "medianMs": 8981,
+        "minMs": 7123,
+        "maxMs": 9983,
+        "nOk": 3,
+        "note": null
+      },
+      "warmReload": {
+        "runs": [
+          2251,
+          2607,
+          2207
+        ],
+        "medianMs": 2251,
+        "minMs": 2207,
+        "maxMs": 2607,
+        "nOk": 3,
+        "note": null
+      }
+    },
+    "b_newTabGeneric": {
+      "openNewTab": {
+        "runs": [
+          1879,
+          1809,
+          1505
+        ],
+        "medianMs": 1809,
+        "minMs": 1505,
+        "maxMs": 1879,
+        "nOk": 3,
+        "note": "click Menu -> Tab baru until overlay closes"
+      },
+      "exampleCom": {
+        "runs": [
+          3517,
+          3190,
+          3003
+        ],
+        "medianMs": 3190,
+        "minMs": 3003,
+        "maxMs": 3517,
+        "nOk": 3,
+        "note": null
+      },
+      "wikipediaJakarta": {
+        "runs": [
+          10094,
+          9447,
+          6348
+        ],
+        "medianMs": 9447,
+        "minMs": 6348,
+        "maxMs": 10094,
+        "nOk": 3,
+        "note": null
+      }
+    },
+    "c_tabSwitch": {
+      "toLoginTab": {
+        "runs": [
+          915,
+          1019,
+          883
+        ],
+        "medianMs": 915,
+        "minMs": 883,
+        "maxMs": 1019,
+        "nOk": 3,
+        "note": null
+      },
+      "toExampleTab": {
+        "runs": [
+          1090,
+          705,
+          819
+        ],
+        "medianMs": 819,
+        "minMs": 705,
+        "maxMs": 1090,
+        "nOk": 3,
+        "note": null
+      },
+      "note": "iframes stay mounted (display:none <-> block); switch should be near-instant in theory"
+    },
+    "d_portalNoLogin": {
+      "lupaPasswordClick": {
+        "runs": [
+          301,
+          639,
+          698
+        ],
+        "medianMs": 639,
+        "minMs": 301,
+        "maxMs": 698,
+        "nOk": 3,
+        "note": "http://localhost:3150/smaspergcikinijakarta/auth/lupa-password"
+      },
+      "nilaiPathViaAddressBar": {
+        "runs": [
+          726,
+          905,
+          468
+        ],
+        "medianMs": 726,
+        "minMs": 468,
+        "maxMs": 905,
+        "nOk": 3,
+        "note": "login-again:http://localhost:3150/smaspergcikinijakarta/login"
+      },
+      "nilaiFinalHref": "http://localhost:3150/smaspergcikinijakarta/login",
+      "nilaiAfterLogin": "NEEDS LOGIN \u2014 cannot be measured without credentials; login is never submitted by this harness"
+    },
+    "e_desktop360": {
+      "loginLoad": {
+        "runs": [
+          5339,
+          7001,
+          6807
+        ],
+        "medianMs": 6807,
+        "minMs": 5339,
+        "maxMs": 7001,
+        "nOk": 3,
+        "note": null
+      },
+      "exampleCom": {
+        "runs": [
+          2147,
+          2078,
+          2311
+        ],
+        "medianMs": 2147,
+        "minMs": 2078,
+        "maxMs": 2311,
+        "nOk": 3,
+        "note": null
+      },
+      "scale": {
+        "stageWidth": 360,
+        "frameTransform": "matrix(0.28125, 0, 0, 0.28125, 0, 0)",
+        "desktopBadge": true,
+        "horizontalOverflow": false
+      },
+      "note": "desktop mode is ON by default; iframe laid out at 1280px and scaled to fit 360px"
+    },
+    "f_backForward": {
+      "historyBack": {
+        "runs": [
+          "FAIL(timeout)",
+          "FAIL(timeout)",
+          "FAIL(timeout)"
+        ],
+        "medianMs": null,
+        "minMs": null,
+        "maxMs": null,
+        "nOk": 0,
+        "note": null
+      },
+      "historyForward": {
+        "runs": [
+          238,
+          137,
+          99
+        ],
+        "medianMs": 137,
+        "minMs": 99,
+        "maxMs": 238,
+        "nOk": 3,
+        "note": null
+      },
+      "ui": {
+        "hasBackButton": false,
+        "toolbarButtons": [
+          "Beranda \u2014 kembali ke halaman login",
+          "Muat ulang",
+          "Pengalih tab \u2014 1 tab terbuka",
+          "Menu"
+        ]
+      },
+      "note": "NO back/forward button exists in the app UI \u2014 measured via the iframe's own history.back()/forward(). DIAGNOSIS (probes /tmp/probe-back2.cjs, /tmp/probe-back3.cjs, 1 Des 2026): history.back() is BROKEN in pristine HEAD 3227b7a3 \u2014 it does NOT return to the previous page; within ~3 s the iframe lands on the hybrid URL /web/en.wikipedia.org/smaspergcikinijakarta/login (web-tab host + Pijar login path, history.length grows 4 -> 6), which never renders content. back() 0/3 in 60 s is therefore a real defect, not a measurement failure. history.forward() 3/3 fast (median 137 ms) is measured FROM that broken intermediate state, not from a clean back-navigation, so it is not a valid forward-navigation timing either. Run 1 of this path was additionally INVALID (link clicked before body links parsed) and was re-measured with the link-presence wait; only the re-run numbers count. NOTE: this note field was annotated post-run with the probe diagnosis; all numbers are untouched from the harness runs.",
+      "backDiagnosis": {
+        "evidence": "probe v3 (/tmp/probe-back3.cjs): Indonesia histLen 4 -> history.back() -> t+2.7s href /web/en.wikipedia.org/smaspergcikinijakarta/login, histLen 6, no heading, stuck 20s+",
+        "alsoSeen": "probe v1 (rapid back+forward 0.5s apart): same hybrid URL appeared at fwd t+3.0s"
+      }
+    }
+  },
+  "upstreamRawHttp": {
+    "loginHtmlMs": [
+      2779,
+      477,
+      431
+    ],
+    "loginHtmlMedianMs": 477,
+    "loginHtmlStatus": 200,
+    "loginHtmlBytes": 1065,
+    "exampleComViaProxyMs": [
+      1478,
+      435
+    ],
+    "exampleComStatus": 200
+  },
+  "rerunAt": "2026-12-01T16:01:44.128Z",
+  "rerunOnly": [
+    "f"
+  ],
+  "probes": {
+    "backDiagnosis": "/tmp/probe-back.cjs, /tmp/probe-back2.cjs, /tmp/probe-back3.cjs (diagnostics only, NOT part of the copy)",
+    "intermittentFirstNav": "probe v2 and v3: first address-bar navigation to en.wikipedia.org/wiki/Jakarta sometimes never leaves the login page within 90 s (href stays login, history.length 2 -> 3); harness (b) reached Jakarta 3/3 (6.3-10 s), so this is intermittent, not systematic \u2014 possibly upstream slowness + the known stale tab.path race"
+  }
+}

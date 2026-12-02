@@ -225,7 +225,14 @@ async function partA() {
       status: 302, headers: { location: "https://evil.example.com/steal" },
     });
     r = await proxyToUpstream(fakeReq(), "https://siswa.pijarsekolah.id", [""]);
-    check("P1-2 foreign redirect refused (502)",
+    check("P1-2 foreign public redirect rewritten to generic relay",
+      r.status === 302 && r.headers.get("location") === "/web/evil.example.com/steal",
+      `${r.status} loc=${r.headers.get("location")}`);
+    stubHandler = () => new Response(null, {
+      status: 302, headers: { location: "http://localhost:9/steal" },
+    });
+    r = await proxyToUpstream(fakeReq(), "https://siswa.pijarsekolah.id", [""]);
+    check("P1-2 dangerous redirect target refused (502)",
       r.status === 502 && (r.headers.get("location") || "") === "",
       `status=${r.status}`);
     stubHandler = () => new Response(null, {
@@ -496,10 +503,11 @@ async function partB() {
     }
   }
   const failed = results.filter((r) => !r.ok);
-  console.log(`\n${results.length - failed.length}/${results.length} checks passed${skipped ? `, ${skipped} skipped` : ""}`);
+  console.log(`\n[test] ${results.length - failed.length}/${results.length} checks passed, ${failed.length} failed.${skipped ? ` ${skipped} skipped.` : ""}`);
   if (failed.length) {
     console.log("FAILED:");
     for (const f of failed) console.log(`  - ${f.name} — ${f.detail}`);
     process.exit(1);
   }
+  console.log("[test] ALL GREEN");
 })();

@@ -1,4 +1,4 @@
-# Pijar Web — Browser
+# Pijar Sekolah
 
 Chrome-like dark browser UI (Next.js App Router + TypeScript) that opens the
 **Pijar Sekolah student login** — SMA Spergi Cikini Jakarta,

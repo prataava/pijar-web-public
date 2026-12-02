@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { NextResponse } from "next/server";
 import { errorResponse, isAllowedGenericHost, proxyToGenericHost } from "@/lib/proxy";
 
 export const runtime = "nodejs";
@@ -20,6 +21,29 @@ type Ctx = { params: Promise<{ parts?: string[] }> };
 async function handler(req: NextRequest, ctx: Ctx) {
   const { parts } = await ctx.params;
   const host = (parts?.[0] ?? "").toLowerCase();
+  // G-07: a full URL of THIS app was typed/pasted in the address bar
+  // (https://<app-origin>/web/example.com/ or /<portal-path>). The parent
+  // turns the app's own host into a web tab, which arrives here as
+  // /web/<self-host>/<inner-path> — and the allowlist below rightly
+  // refuses the self-loop with a 400. Unwrap it instead: redirect to
+  // the inner path, which is a real relay path (/web/..., /pijar-api/...,
+  // /pijar/...) or a portal virtual path. The hostname comparison (port
+  // stripped) means this only ever fires for this app itself.
+  const selfHost = req.headers.get("host");
+  if (host && selfHost) {
+    const selfName = selfHost.toLowerCase().split(":")[0] ?? "";
+    const firstName = host.split(":")[0] ?? "";
+    if (selfName && firstName === selfName) {
+      const rest = (parts ?? []).slice(1).join("/");
+      if (rest) {
+        const url = req.nextUrl.clone();
+        url.pathname = `/${rest}`;
+        return NextResponse.redirect(url);
+      }
+      // Tanpa inner path (mis. /web/localhost/ di staging): bukan unwrap —
+      // jatuh ke allowlist di bawah (localhost -> 400).
+    }
+  }
   if (!host || !isAllowedGenericHost(host, req.headers.get("host"))) {
     // P2-4: navigasi iframe mendapat halaman error yang bisa dibaca +
     // tombol muat ulang; pemanggil API tetap mendapat JSON.

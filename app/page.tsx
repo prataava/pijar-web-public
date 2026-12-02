@@ -1,6 +1,22 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  IDLE_WARM_DELAY_MS,
+  IDLE_WARM_STAGGER_MS,
+  STAGE_DEBOUNCE_MS,
+  clearStagedAt,
+  isExamTarget,
+  isPrefetchable,
+  isPristineLoginTab,
+  isStagedKey,
+  markStaged,
+  recordPrefetchEvent,
+  relayUrlForTab,
+  takeStagedAt,
+  targetsEqual,
+} from "@/lib/prefetch";
+import { classifyPrefetch, isSafeToPrefetch } from "@/lib/prefetch-safety";
 
 const REAL_HOST = "siswa.pijarsekolah.id";
 const LOGIN_PATH = "/smaspergcikinijakarta/login";
@@ -18,6 +34,14 @@ type Tab = {
   /** Web tabs only: the host (e.g. "example.com"). Empty for Pijar tabs. */
   host: string;
   reloadKey: number;
+  /** Instant prefetch: a speculative background tab, hidden from the tab
+   *  switcher until adopted (or dropped). Its iframe loads the target
+   *  early; adopting it just activates an already-loading document. */
+  staged?: boolean;
+  /** Instant prefetch: a restored background tab whose iframe starts
+   *  without `src` and is warmed when the app is idle (or on hover /
+   *  activation). The active tab and exam tabs are never deferred. */
+  deferred?: boolean;
   /** FIX-HISTORY-BACK: the iframe's `src` attribute, DECOUPLED from
    *  `path`. `path` is the tab's CURRENT page — synced from the iframe
    *  on every in-iframe navigation (link click, back/forward) for the
@@ -36,6 +60,10 @@ type Tab = {
 
 type Target = { kind: TabKind; host: string; path: string };
 
+/** G-04: satu entri history outer (browser) mencerminkan satu langkah
+ *  di dalam web — navigasi tab aktif, tab baru, atau pindah tab. */
+type OuterEntry = { tabId: string; kind: TabKind; host: string; path: string };
+
 const DESKTOP_WIDTH = 1280;
 const MOBILE_WIDTH = 390;
 
@@ -48,10 +76,27 @@ const MOBILE_WIDTH = 390;
  *  - PENDING_NAV_IN_FLIGHT_MS (45 dtk, selaras dengan waitIframeUrl 45 dtk
  *    di test-fake-all-detect): laporan dari dokumen lama (`from`) diabaikan
  *    selama ini — navigasi belum commit sama sekali, bukan navigasi basi.
- *    Cap ini juga batas atas: navigasi yang benar-benar gagal tidak menahan
- *    tab selamanya; setelah cap habis laporan lama diterima (tab revert). */
+ *  - B2.1: setelah cap habis, laporan LAMA (`from`) TIDAK PERNAH lagi
+ *    diterima — laporan itu tetap diabaikan dan guard dipertahankan, jadi
+ *    tab.path tidak bisa di-revert ke halaman lama (mis. login) oleh poll
+ *    atau postMessage dari dokumen yang sudah ditinggalkan. Navigasi yang
+ *    benar-benar commit membersihkan guard lewat laporan target atau
+ *    lokasi ketiga; navigasi yang benar-benar gagal cukup membuat pill
+ *    menampilkan target sementara iframe masih di halaman lama, dan
+ *    tombol Muat ulang (yang membaca lokasi live) yang memperbaikinya.
+ *    Toggle mode desktop / restore juga tidak lagi memakai path basi
+ *    (lihat toggle + restore di bawah). */
 const PENDING_NAV_GUARD_MS = 30_000;
 const PENDING_NAV_IN_FLIGHT_MS = 45_000;
+
+/** G-01 (mitigasi parent — deteksi + pemulihan; intersepsi location.* di
+ *  non-Chromium mustahil dari shim): masa tenggang setelah tab terdeteksi
+ *  di luar web sebelum parent mengembalikannya ke relay; batas pemulihan
+ *  otomatis beruntun per tab (tanpa sinkronisasi sukses di antaranya);
+ *  lama penanda "DIKEMBALIKAN KE WEB" tampil. */
+const OUTSIDE_GRACE_MS = 2_000;
+const MAX_AUTO_RECOVERIES = 3;
+const RETURNED_BADGE_MS = 6_000;
 
 let tabSeq = 0;
 function newTab(
@@ -87,13 +132,24 @@ function searchTarget(query: string): Target {
  *  - a leading "/" -> Pijar path (existing behaviour)
  *  - the Pijar host -> Pijar tab (existing behaviour)
  *  - domain-like input, with or without scheme -> web tab via the generic relay
- *  - plain words -> Google search (also via the relay) */
+ *  - plain words -> Google search (also via the relay)
+ *  B2.3: fragment (#...) DIPERTAHANKAN pada path yang dihasilkan — link
+ *  ujian ber-hash-routing (#/exam/..., #/token/...) kehilangan fragment
+ *  bila dibuang di sini. Fragment dipisah SEBELUM host/path dipecah,
+ *  supaya "example.com#/x" menghasilkan host "example.com", bukan
+ *  "example.com#".
+ *  B3 (multi-label): encoding SAMA dengan lib/proxy.ts saat ini
+ *  (relayPrefixForHost / rewriteLocation): label digabung apa adanya
+ *  dengan titik — a.b.pijarsekolah.id -> /pijar-api/a.b/... (satu segmen
+ *  "a.b", tanpa encode). CATATAN: route app/pijar-api/[service] saat ini
+ *  menolak titik (regex /^[a-z0-9-]+$/ -> 400) — agen proxy harus
+ *  mengizinkan titik di segmen service agar bentuk ini lolos; parent
+ *  tidak meng-encode lain supaya tetap konsisten dengan proxy. */
 function resolveAddress(raw: string): Target {
   const trimmed = raw.trim();
   if (!trimmed) return { kind: "pijar", host: "", path: LOGIN_PATH };
   if (trimmed.startsWith("/")) {
-    const p = trimmed.split("#")[0] || "/";
-    return { kind: "pijar", host: "", path: p };
+    return { kind: "pijar", host: "", path: trimmed };
   }
   let s = trimmed;
   const scheme = s.match(/^([a-z][a-z0-9+.-]*):\/\//i);
@@ -103,13 +159,15 @@ function resolveAddress(raw: string): Target {
     s = s.slice(scheme[0].length);
   }
   s = s.replace(/^\/+/, "");
-  const slash = s.indexOf("/");
-  const first = slash === -1 ? s : s.slice(0, slash);
-  const rest = slash === -1 ? "" : s.slice(slash);
+  const hashIdx = s.indexOf("#");
+  const hash = hashIdx === -1 ? "" : s.slice(hashIdx);
+  const noHash = hashIdx === -1 ? s : s.slice(0, hashIdx);
+  const slash = noHash.indexOf("/");
+  const first = slash === -1 ? noHash : noHash.slice(0, slash);
+  const rest = slash === -1 ? "" : noHash.slice(slash);
   const lowerFirst = first.toLowerCase();
   if (lowerFirst === REAL_HOST || lowerFirst.startsWith(`${REAL_HOST}:`)) {
-    const p = (rest || "/").split("#")[0] || "/";
-    return { kind: "pijar", host: "", path: p };
+    return { kind: "pijar", host: "", path: (rest || "/") + hash };
   }
   // Any other *.pijarsekolah.id host (e.g. exam.pijarsekolah.id/cbt/...)
   // is a Pijar tab served through its /pijar-api/<service> relay — NOT a
@@ -121,14 +179,44 @@ function resolveAddress(raw: string): Target {
       lowerFirst === "pijarsekolah.id"
         ? "pijarsekolah.id"
         : lowerFirst.slice(0, -".pijarsekolah.id".length);
-    const p = (`/pijar-api/${label}${rest || "/"}`).split("#")[0] || "/";
-    return { kind: "pijar", host: "", path: p };
+    return { kind: "pijar", host: "", path: `/pijar-api/${label}${rest || "/"}${hash}` };
   }
   if (first.includes(".")) {
-    const p = (rest || "/").split("#")[0] || "/";
-    return { kind: "web", host: lowerFirst, path: p };
+    return { kind: "web", host: lowerFirst, path: (rest || "/") + hash };
   }
   return searchTarget(trimmed);
+}
+
+/** Parse a relay path (dari shim via postMessage `pijar-open-tab`) menjadi
+ *  Target tab. Kontrak: path "/pijar-api/exam/..." atau "/web/<host>/..."
+ *  (boleh membawa query + fragment); "/pijar/portal/..." dipetakan ke
+ *  virtual path Pijar, "/pijar/<relay-tetap>/..." disimpan verbatim.
+ *  Path di luar ketiga prefix relay -> null (diabaikan, tanpa ack). */
+function targetFromRelayPath(rawPath: string): Target | null {
+  if (rawPath.startsWith(`${WEB_PREFIX}/`)) {
+    const rest = rawPath.slice(WEB_PREFIX.length + 1);
+    const hashIdx = rest.indexOf("#");
+    const hash = hashIdx === -1 ? "" : rest.slice(hashIdx);
+    const noHash = hashIdx === -1 ? rest : rest.slice(0, hashIdx);
+    const slash = noHash.indexOf("/");
+    const host = slash === -1 ? noHash : noHash.slice(0, slash);
+    const path = (slash === -1 ? "/" : noHash.slice(slash)) + hash;
+    if (!host) return null;
+    return { kind: "web", host, path };
+  }
+  if (rawPath.startsWith("/pijar-api/")) {
+    return { kind: "pijar", host: "", path: rawPath };
+  }
+  if (rawPath === PORTAL_PREFIX || rawPath.startsWith(`${PORTAL_PREFIX}/`)) {
+    const p = rawPath.slice(PORTAL_PREFIX.length) || "/";
+    return { kind: "pijar", host: "", path: p };
+  }
+  if (rawPath.startsWith("/pijar/")) {
+    // Relay Pijar tetap lain (/pijar/auth/...) — simpan verbatim;
+    // iframeSrc memakai path /pijar/... apa adanya (bukan + /pijar/portal).
+    return { kind: "pijar", host: "", path: rawPath };
+  }
+  return null;
 }
 
 /** Normalise whatever the iframe reported into a Pijar virtual path. */
@@ -146,6 +234,93 @@ function normalisePijarPath(raw: string): string {
   return s.split("#")[0] || "/";
 }
 
+/** Prefix relay exam — shim men-strip prefix ini via history.replaceState
+ *  di awal boot SPA ujian, sehingga location.pathname iframe menjadi
+ *  /cbt/<uuid> (atau /login, /logout saat SPA redirect tanpa token).
+ *  Tanpa basename, router SPA ujian me-render 404-nya sendiri bila
+ *  melihat pathname /pijar-api/exam/cbt/<uuid> — karena itu shim yang
+ *  men-strip, BUKAN parent yang me-rewrite URL.
+ *  Parent HARUS memetakan pathname hasil-strip itu kembali ke relay exam
+ *  untuk pill alamat + judul tab — dan JANGAN PERNAH me-re-navigasi
+ *  iframe karena path itu (iframe sudah benar; yang dipakai toggle /
+ *  restore / reload adalah path relay exam, bukan hasil-strip). */
+const EXAM_RELAY_PREFIX = "/pijar-api/exam";
+
+/** True bila pathname adalah route SPA ujian hasil-strip shim exam. */
+function isExamStrippedPath(pathname: string): boolean {
+  return (
+    pathname === "/login" ||
+    pathname === "/logout" ||
+    pathname.startsWith("/cbt/")
+  );
+}
+
+/** Port relay exam (":8443") yang berlaku untuk tab ini, atau "" bila
+ *  relay exam tanpa port.
+ *
+ *  Sumber, berurutan:
+ *   1. Konteks tab — segmen pertama tab.path sendiri:
+ *      `/pijar-api/exam:8443/...` -> ":8443". Ini sumber utama: per-tab,
+ *      dan bertahan selama tab.path disinkronkan dari lokasi live.
+ *   2. Cookie exam `__pijar_exam` ("1" / "1:<port>", format yang sama
+ *      dengan yang dibaca middleware) — penyelamat bila tab.path sudah
+ *      kehilangan port (mis. tab dipulihkan dari sessionStorage yang
+ *      tersimpan sebelum perbaikan ini, saat poll sudah menimpa path
+ *      dengan hasil pemetaan tanpa port). Cookie ini dibaca dari
+ *      document.cookie parent: iframe exam satu origin dengan parent,
+ *      jadi cookie yang dipasang shim terlihat di sini.
+ *  `__pijar_exam_srv` TIDAK bisa dibaca dari page JS (HttpOnly) — itu
+ *  hanya dipakai middleware di sisi server (dan di sana sudah benar).
+ *  ":443" diperlakukan sebagai tanpa suffix (443 = default https),
+ *  persis seperti parseExamCookie di middleware. Nilai di luar
+ *  1..65535 atau format lain diabaikan (fail closed -> tanpa port). */
+function examPortSuffix(tabPath: string | undefined): string {
+  if (tabPath) {
+    const m = /^\/pijar-api\/exam:(\d{1,5})(?=\/|$)/.exec(tabPath);
+    if (m) {
+      const port = Number(m[1]);
+      if (port >= 1 && port <= 65535 && port !== 443) return `:${port}`;
+      return "";
+    }
+  }
+  try {
+    const raw = document.cookie
+      .split(";")
+      .map((s) => s.trim())
+      .find((s) => s.startsWith("__pijar_exam="));
+    if (raw) {
+      const value = decodeURIComponent(raw.slice("__pijar_exam=".length));
+      const m = /^1(?::(\d{1,5}))?$/.exec(value);
+      if (m) {
+        const port = m[1] ? Number(m[1]) : 0;
+        if (port >= 1 && port <= 65535 && port !== 443) return `:${port}`;
+      }
+    }
+  } catch {
+    // document.cookie tidak tersedia / nilai rusak — tanpa port.
+  }
+  return "";
+}
+
+/** Petakan pathname hasil-strip shim exam kembali ke path relay exam,
+ *  berdasarkan path tab saat ini. Hanya berlaku bila tab adalah tab relay
+ *  exam (path diawali /pijar-api/exam) — tab portal/generik tidak pernah
+ *  punya pathname /cbt/... atau /login bare, jadi tidak ada ambiguitas.
+ *  Port relay DIPERTAHANKAN (G-08 follow-up): tab exam ber-port
+ *  (/pijar-api/exam:8443) yang pathname-nya di-strip shim kembali ke
+ *  /pijar-api/exam:8443/... — bukan ke relay polos — supaya toggle
+ *  desktop / restore / reload yang digerakkan parent tidak mendarat di
+ *  server exam yang salah. Mengembalikan null bila bukan kasus
+ *  exam-strip. */
+function examRelayPath(
+  tabPath: string | undefined,
+  pathname: string,
+): string | null {
+  if (!tabPath || !tabPath.startsWith(EXAM_RELAY_PREFIX)) return null;
+  if (!isExamStrippedPath(pathname)) return null;
+  return `${EXAM_RELAY_PREFIX}${examPortSuffix(tabPath)}${pathname}`;
+}
+
 /** Samakan dua path dengan toleransi encoding URL: `link=https://…` (mentah,
  * dari postMessage pertama) dan `link=https%3A%2F%2F…` (ternormalisasi
  * browser/proxy) adalah halaman yang sama. Tanpa ini, parent menulis
@@ -161,6 +336,12 @@ function samePath(a: string, b: string): boolean {
   }
 }
 
+/** Buang fragment (#...) dari sebuah path untuk perbandingan lokasi. */
+function stripHash(p: string): string {
+  const i = p.indexOf("#");
+  return i === -1 ? p : p.slice(0, i);
+}
+
 /** Samakan dua target navigasi (kind + host + path dengan toleransi encoding). */
 function sameTarget(a: Target, b: Target): boolean {
   return a.kind === b.kind && a.host === b.host && samePath(a.path, b.path);
@@ -170,8 +351,18 @@ function sameTarget(a: Target, b: Target): boolean {
  *  is same-origin, so the parent can read contentWindow.location directly.
  *  `__pijar_desktop` is stripped: it is an internal param, not part of the
  *  tab's path. Returns null when the location is not a relay URL yet
- *  (about:blank while loading). */
-function parseRelayLocation(pathname: string, search: string): Target | null {
+ *  (about:blank while loading).
+ *  B2.3: `hash` (loc.hash, termasuk "#") ikut disimpan di path — halaman
+ *  hash-routing akan kehilangan rutenya bila poll/postMessage memangkas
+ *  fragment di setiap tick.
+ *  `tabPath` (path tab saat ini) adalah konteks untuk pemetaan exam-strip:
+ *  bila iframe adalah tab relay exam dan location.pathname-nya hasil-strip
+ *  shim (/cbt/..., /login, /logout), path dikembalikan ke relay exam
+ *  (/pijar-api/exam/...). Tanpa konteks ini, poll akan menulis path
+ *  hasil-strip ke tab dan toggle/restore me-reload /pijar/portal/cbt/...
+ *  (404). Iframe TIDAK PERNAH di-re-navigasi karena path ini — yang
+ *  dipakai toggle/reload/restore adalah path relay hasil pemetaan. */
+function parseRelayLocation(pathname: string, search: string, hash = "", tabPath?: string): Target | null {
   const params = new URLSearchParams(search);
   params.delete("__pijar_desktop");
   const qs = params.toString();
@@ -182,18 +373,24 @@ function parseRelayLocation(pathname: string, search: string): Target | null {
     const host = slash === -1 ? rest : rest.slice(0, slash);
     const path = slash === -1 ? "/" : rest.slice(slash);
     if (!host) return null;
-    return { kind: "web", host, path: path + query };
+    return { kind: "web", host, path: path + query + hash };
   }
   if (pathname.startsWith("/pijar-api/")) {
-    return { kind: "pijar", host: "", path: pathname + query };
+    return { kind: "pijar", host: "", path: pathname + query + hash };
+  }
+  // Pathname hasil-strip shim exam — petakan kembali ke relay exam
+  // (hanya bila tab ini memang tab relay exam; lihat examRelayPath).
+  const exam = examRelayPath(tabPath, pathname);
+  if (exam) {
+    return { kind: "pijar", host: "", path: exam + query + hash };
   }
   if (pathname.startsWith(PORTAL_PREFIX)) {
-    return { kind: "pijar", host: "", path: normalisePijarPath(pathname) + query };
+    return { kind: "pijar", host: "", path: normalisePijarPath(pathname) + query + hash };
   }
   if (pathname.startsWith("/")) {
     // Virtual Pijar path (middleware rewrites it to the portal server-side,
     // but location.pathname keeps the virtual form).
-    return { kind: "pijar", host: "", path: normalisePijarPath(pathname) + query };
+    return { kind: "pijar", host: "", path: normalisePijarPath(pathname) + query + hash };
   }
   return null;
 }
@@ -219,8 +416,19 @@ function titleFor(tab: Tab): string {
     return tab.host;
   }
   if (tab.path === LOGIN_PATH || tab.path.endsWith("/login")) return "Login Pijar";
+  // REBRAND-V2: tab ujian memakai judul tab SPA ujian Pijar sendiri
+  // ("Asesmen - Pijar Sekolah") — sama seperti tab exam.pijarsekolah.id
+  // asli di screenshot user. Sebelumnya label strip tab ujian adalah
+  // uuid mentah dari segmen terakhir path.
+  if (
+    tab.path.startsWith(EXAM_RELAY_PREFIX) ||
+    tab.path.includes("/cbt/")
+  )
+    return "Asesmen - Pijar Sekolah";
   const segs = tab.path.split("/").filter(Boolean);
-  const last = segs.length > 0 ? segs[segs.length - 1] : "";
+  const lastRaw = segs.length > 0 ? segs[segs.length - 1] : "";
+  // B2.3: judul tidak membawa fragment hash-routing (#/exam/...).
+  const last = (lastRaw ?? "").split("#")[0] ?? "";
   if (!last) return "Pijar Sekolah";
   // P1-4: path bisa berisi % yang tidak valid (ketik /%ZZ, atau postMessage
   // dari halaman dalam) — decodeURIComponent melempar URIError dan akan
@@ -235,6 +443,20 @@ function titleFor(tab: Tab): string {
   return pretty.charAt(0).toUpperCase() + pretty.slice(1);
 }
 
+/** Judul <title> browser untuk tab aktif (REBRAND-V2): meniru judul tab
+ *  Pijar asli — tab ujian "Asesmen - Pijar Sekolah", tab portal
+ *  "Pijar Sekolah", tab generik judul situsnya (atau "Pijar Sekolah"
+ *  bila host kosong). */
+function documentTitleFor(tab: Tab): string {
+  if (
+    tab.kind === "pijar" &&
+    (tab.path.startsWith(EXAM_RELAY_PREFIX) || tab.path.includes("/cbt/"))
+  )
+    return "Asesmen - Pijar Sekolah";
+  if (tab.kind === "web") return tab.host || "Pijar Sekolah";
+  return "Pijar Sekolah";
+}
+
 /** Persistensi tab (P1-6): daftar tab + tab aktif + mode desktop disimpan
  * di sessionStorage parent dan dipulihkan saat mount, supaya reload halaman
  * luar tidak menghapus semua tab (termasuk tab ujian). sessionStorage, bukan
@@ -247,7 +469,7 @@ function readPersistedState(): PersistedState | null {
     if (!raw) return null;
     const data = JSON.parse(raw) as Partial<PersistedState>;
     if (!Array.isArray(data.tabs) || data.tabs.length === 0) return null;
-    const tabs = data.tabs
+    const valid = data.tabs
       .filter(
         (t): t is Tab =>
           !!t &&
@@ -258,13 +480,32 @@ function readPersistedState(): PersistedState | null {
           typeof t.host === "string" &&
           typeof t.reloadKey === "number",
       )
+      // Instant prefetch: staged tabs were speculative — they never restore.
+      .filter((t) => !t.staged)
       .slice(0, 20);
-    if (tabs.length === 0) return null;
+    if (valid.length === 0) return null;
     const activeId =
       typeof data.activeId === "string" &&
-      tabs.some((t) => t.id === data.activeId)
+      valid.some((t) => t.id === data.activeId)
         ? data.activeId
-        : tabs[0].id;
+        : valid[0].id;
+    // Instant prefetch: restored BACKGROUND tabs start deferred (iframe
+    // without src) and are warmed when idle — a reload with many tabs no
+    // longer boots them all at once against the active tab. The active tab
+    // and exam tabs always load eagerly, exactly as before.
+    const tabs = valid.map((t) => ({
+      id: t.id,
+      kind: t.kind,
+      path: t.path,
+      host: t.host,
+      reloadKey: t.reloadKey,
+      // FIX-HISTORY-BACK: `src` is never trusted from storage — the
+      // restore effect below recomputes it from the synced path.
+      src: "",
+      deferred:
+        t.id !== activeId &&
+        !isExamTarget({ kind: t.kind, host: t.host, path: t.path }),
+    }));
     return {
       tabs,
       activeId,
@@ -286,6 +527,21 @@ function IconReload() {
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       <path d="M17.65 6.35A8 8 0 1 0 19.73 14h-2.08a6 6 0 1 1-1.41-6.24L13 11h7V4l-2.35 2.35z" />
+    </svg>
+  );
+}
+/** G-04: tombol Back/Forward parent — traverse NATIVE iframe. */
+function IconBack() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z" />
+    </svg>
+  );
+}
+function IconForward() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z" />
     </svg>
   );
 }
@@ -358,21 +614,22 @@ function IconExpand() {
  *  anymore: the rendered `src` is the tab's stored `src`, so syncing a
  *  tab's path from an in-iframe navigation can never re-navigate the
  *  iframe. Takes a Target (kind/host/path) so callers can build the URL
- *  for a navigation target that is not a tab yet. */
+ *  for a navigation target that is not a tab yet.
+ *  BATCH-2 MERGE (mobile + prefetch): the param comes from
+ *  `desktopStamp` — the mode as of the tab's last navigation / reload /
+ *  new tab, NOT the live toggle state (see desktopStampRef). The URL
+ *  itself is built by relayUrlForTab (lib/prefetch.ts); the staged-
+ *  prefetch machinery keys on this exact URL. INSTANT-REBASE:
+ *  relayUrlForTab preserves the two behaviours the prefetch patch did
+ *  not know about — /pijar/ paths verbatim and the B2.3 fragment rule
+ *  (param before "#"). */
 function iframeSrc(
   tab: { kind: TabKind; host: string; path: string },
-  desktop: boolean,
+  desktopStamp: boolean,
 ): string {
-  // Exam/API relay tabs keep their relay path verbatim; portal tabs get
-  // the /pijar/portal prefix; web tabs go through /web/<host>.
-  const base =
-    tab.kind === "web"
-      ? `${WEB_PREFIX}/${tab.host}${tab.path}`
-      : tab.path.startsWith("/pijar-api/")
-        ? tab.path
-        : `${PORTAL_PREFIX}${tab.path}`;
-  const sep = base.includes("?") ? "&" : "?";
-  return `${base}${sep}__pijar_desktop=${desktop ? "1" : "0"}`;
+  // Relay URL incl. the desktop-mode param — see lib/prefetch.ts
+  // (relayUrlForTab); the staged-prefetch machinery keys on this URL.
+  return relayUrlForTab(tab, desktopStamp);
 }
 
 export default function Page() {
@@ -382,6 +639,15 @@ export default function Page() {
   // hydration error #418 dan seluruh pohon di-render ulang.
   const [tabs, setTabs] = useState<Tab[]>(() => [newTab(LOGIN_PATH)]);
   const [activeId, setActiveId] = useState<string>(() => tabs[0].id);
+  /** Tab "hangat": tab non-aktif yang TERAKHIR aktif — satu-satunya tab
+   *  non-aktif yang lapis render-nya dipertahankan hidup
+   *  (.tab-inactive, visibility:hidden). Tab non-aktif lainnya "dingin"
+   *  (.tab-cold, display:none seperti dulu). Tanpa batas ini, N tab
+   *  berat yang semuanya tetap me-render penuh akan berebut CPU/GPU
+   *  dengan tab aktif — di viewport 1280 (scale 1) itu justru
+   *  memperlambat switch. Pola pakai yang umum (bolak-balik 2 tab)
+   *  selalu hangat↔hangat karena tab yang ditinggal selalu jadi warm. */
+  const [warmId, setWarmId] = useState<string | null>(null);
   const [desktopMode, setDesktopMode] = useState(true);
   const [chromeHidden, setChromeHidden] = useState(false);
   /** Ukuran area konten (px) — dasar faktor scale mode desktop. */
@@ -417,8 +683,80 @@ export default function Page() {
   const addrFocused = useRef(false);
   const addrInputRef = useRef<HTMLInputElement | null>(null);
   const iframeRefs = useRef<Record<string, HTMLIFrameElement | null>>({});
+  /** Mode desktop yang dicap ke URL iframe (lihat iframeSrc): hanya
+   * diperbarui saat navigasi / reload / tab baru — TIDAK saat toggle,
+   * supaya toggle tidak pernah me-reload iframe. Nilai awal true = default
+   * parent (desktop ON); effect restore di bawah menyelaraskannya bila
+   * state tersimpan berkata lain (sekali, dengan satu reload korektif).
+   * BATCH-2 MERGE: main sudah memakai stored `src` (FIX-HISTORY-BACK),
+   * jadi cap ini juga yang dipakai semua situs konstruksi `src`
+   * (navigateActive / reloadActive / newTab / restore / stageForDraft);
+   * toggle hanya mengubah scale + broadcast ke shim, bukan `src`. */
+  const desktopStampRef = useRef(true);
+  /** INSTANT-PAINT: kunci load tab `${id}:${reloadKey}`.
+   *  `readyByTab` = tab yang isinya sudah terkonfirmasi tampil; skeleton
+   *  tampil selama kunci tab aktif belum ada di sini. `seenLoadRef` =
+   *  kunci yang sudah pernah fire onLoad sekali (load berikutnya dengan
+   *  kunci sama = navigasi MPA di dalam iframe). `loadedAtRef` = waktu
+   *  load terakhir per kunci (batas atas pelepasan skeleton).
+   *  BATCH-2 MERGE: kunci TIDAK memuat mode desktop (berbeda dari patch
+   *  paint asli) — toggle tidak lagi me-reload iframe (mobile), jadi
+   *  ganti mode bukan dokumen baru dan tidak boleh memunculkan skeleton. */
+  const [readyByTab, setReadyByTab] = useState<Record<string, string>>({});
+  const readyByTabRef = useRef(readyByTab);
+  useEffect(() => {
+    readyByTabRef.current = readyByTab;
+  }, [readyByTab]);
+  const seenLoadRef = useRef<Set<string>>(new Set());
+  const loadedAtRef = useRef<Record<string, number>>({});
+
+  /** B2.5: hitung kegagalan sinkronisasi beruntun per tab (syncTabFromFrame)
+   *  — satu gagal bisa jadi transien unload; penanda "di luar web" baru
+   *  muncul setelah 3 gagal beruntun (~900 ms poll) supaya tidak berkedip. */
+  const crossOriginFailsRef = useRef<Record<string, number>>({});
+  /** B2.5: tab yang iframenya terdeteksi cross-origin (sync gagal terus)
+   *  — pill alamat menampilkan penanda "DI LUAR WEB" alih-alih diam. */
+  const [outsideWebIds, setOutsideWebIds] = useState<Record<string, boolean>>({});
+  /** G-01 (mitigasi parent): kapan tab pertama kali terdeteksi di luar web
+   *  (tabId -> Date.now()). Dipakai masa tenggang sebelum pemulihan. */
+  const outsideSinceRef = useRef<Record<string, number>>({});
+  /** G-01: cermin outsideWebIds untuk interval pemulihan (state tertinggal
+   *  satu render bila dibaca dari closure interval). WAJIB salinan
+   *  ({ ...outsideWebIds }), BUKAN alias objek state: blok catch menulis
+   *  outsideWebIdsRef.current[id] = true, dan bila ref meng-alias state,
+   *  penulisan itu memutasi state di tempat — updater setOutsideWebIds
+   *  lalu melihat prev[id] sudah true, mengembalikan objek yang sama,
+   *  React bail out, dan badge "DI LUAR WEB" tidak pernah ter-render
+   *  (T1c: state termutasi tapi DOM tak berubah; pemulihan tetap jalan
+   *  karena membaca ref, bukan state). */
+  const outsideWebIdsRef = useRef<Record<string, boolean>>({});
+  useEffect(() => {
+    outsideWebIdsRef.current = { ...outsideWebIds };
+  }, [outsideWebIds]);
+  /** G-01: hitung pemulihan otomatis beruntun per tab (tanpa sinkronisasi
+   *  sukses di antaranya) — dibatasi supaya halaman yang lolos lagi di
+   *  setiap load tidak di-remount tanpa henti. */
+  const recoveryCountRef = useRef<Record<string, number>>({});
+  /** G-01: tab yang baru saja dikembalikan ke dalam web (tabId -> timestamp
+   *  pemulihan) — pill menampilkan penanda "DIKEMBALIKAN KE WEB". */
+  const [returnedToWeb, setReturnedToWeb] = useState<Record<string, number>>({});
+  const returnedTimersRef = useRef<Record<string, number>>({});
+  /** G-01: cermin desktopMode untuk interval pemulihan. */
+  const desktopModeRef = useRef(desktopMode);
+  useEffect(() => {
+    desktopModeRef.current = desktopMode;
+  }, [desktopMode]);
 
   const activeTab = tabs.find((t) => t.id === activeId) ?? tabs[0];
+  /** Tabs the user sees (staged prefetch tabs are hidden until adopted). */
+  const visibleTabs = tabs.filter((t) => !t.staged);
+
+  // REBRAND-V2: judul tab browser mengikuti tab aktif — meniru judul tab
+  // Pijar asli: tab ujian "Asesmen - Pijar Sekolah", tab portal
+  // "Pijar Sekolah", tab generik judul situsnya (atau "Pijar Sekolah").
+  useEffect(() => {
+    document.title = documentTitleFor(activeTab);
+  }, [activeTab]);
 
   // Mirror of the tab list for the location poll: lets applyReported skip
   // the setTabs call entirely when nothing changed, so the 600 ms poll
@@ -428,17 +766,155 @@ export default function Page() {
     tabsRef.current = tabs;
   }, [tabs]);
 
+  // G-04: mirror of the active tab id for the popstate handler (registered once).
+  const activeIdRef = useRef(activeId);
+  useEffect(() => {
+    activeIdRef.current = activeId;
+  }, [activeId]);
+
+  // G-04: cermin history outer (browser) — entries + posisi saat ini.
+  // entries[i] adalah langkah web ke-i; index menunjuk entri yang sedang
+  // tampil. Satu entri per langkah web, supaya Back/Forward browser
+  // berjalan 1:1 dengan traverse iframe.
+  const outerHistRef = useRef<{ entries: OuterEntry[]; index: number }>({
+    entries: [],
+    index: -1,
+  });
+  // G-04: panjang joint history tepat saat entri basis di-push. Dipakai
+  // guard tombol Back: entri basis di sesi segar selalu di-push saat
+  // panjang 3 ([entri awal, /, basis]) — tidak ada halaman nyata di
+  // belakangnya. Pasca-reload, basis di-push ulang di posisi yang lebih
+  // jauh (panjang > 3) karena langkah pra-reload masih ada di belakang.
+  const baseLenRef = useRef(0);
+  /** G-04 (desain ulang, Des 2026 — bukti probe v3): SATU entri joint
+   *  per langkah web, ditandai via replaceState, BUKAN pushState per
+   *  navigasi.
+   *
+   *  Bukti yang memaksa desain ulang: joint session history browser
+   *  mencampur entri outer pushState + navigasi iframe (satu nav
+   *  address bar = 2 entri). Entri pushState dibuat SEBELUM iframe
+   *  commit, jadi iframe-state-nya masih halaman SEBELUMNYA; Back
+   *  browser ke entri itu mengembalikan iframe ke halaman lama TANPA
+   *  popstate (dokumen + state object top-level sama), lalu poll
+   *  menyinkronkan path dan pushOuterEntry lama me-push DUPLIKAT —
+   *  memotong seluruh forward history (probe: Forward mati total
+   *  setelah satu Back). Dan popstate yang sempat menyala SUDAH
+   *  memindahkan iframe lewat restorasi joint, sehingga traverse
+   *  delta di handler lama overshoot satu langkah.
+   *
+   *  Desain baru:
+   *   - pushState HANYA untuk entri basis (langkah pertama yang
+   *     terkonfirmasi — ditunda sampai iframe commit, supaya
+   *     iframe-state-nya halaman itu sendiri, bukan about:blank).
+   *   - Setiap langkah terkonfirmasi berikutnya DITANDAI pada entri
+   *     joint-nya sendiri via replaceState({__pijarOuter, idx}) —
+   *     replaceState tidak menambah entri dan tidak mengubah URL,
+   *     jadi satu langkah web = tepat satu entri joint, dan setiap
+   *     Back/Forward browser menyalakan popstate (state object
+   *     selalu berubah antar langkah).
+   *   - Handler popstate TIDAK PERNAH me-traverse iframe: restorasi
+   *     joint SUDAH menaruh iframe di halaman yang benar; handler
+   *     hanya mengadopsi index + pindah tab bila perlu.
+   *  Dipanggil hanya dari jalur yang SUDAH terkonfirmasi lokasi live
+   *  (applyReported — poll + pijar-nav tervalidasi G-09); JANGAN dari
+   *  navigateActive (path diminta belum tentu commit — menandai entri
+   *  lama dengan idx baru akan merusaknya). */
+  const markOuterStep = useCallback(
+    (tab: { id: string; kind: TabKind; host: string; path: string }) => {
+      const hist = outerHistRef.current;
+      // Entri basis: mirror masih kosong — push SATU entri (satu-satunya
+      // pushState dalam desain ini).
+      if (hist.entries.length === 0) {
+        hist.entries = [
+          { tabId: tab.id, kind: tab.kind, host: tab.host, path: tab.path },
+        ];
+        hist.index = 0;
+        try {
+          window.history.pushState({ __pijarOuter: true, idx: 0 }, "");
+          baseLenRef.current = window.history.length;
+        } catch {
+          // pushState bisa melempar di konteks aneh — aplikasi tetap
+          // jalan, hanya mirroring Back browser yang hilang.
+        }
+        return;
+      }
+      // Traverse (Back/Forward browser atau toolbar): entri joint yang
+      // sedang tampil sudah bertanda idx langkah itu, dan halaman live
+      // cocok dengan entri tersebut — adopsi saja, jangan append.
+      const st = window.history.state as {
+        __pijarOuter?: unknown;
+        idx?: unknown;
+      } | null;
+      const stateIdx =
+        st && st.__pijarOuter === true && typeof st.idx === "number"
+          ? st.idx
+          : -1;
+      if (stateIdx >= 0 && stateIdx < hist.entries.length) {
+        const e = hist.entries[stateIdx];
+        if (
+          e &&
+          e.tabId === tab.id &&
+          e.kind === tab.kind &&
+          e.host === tab.host &&
+          samePath(e.path, tab.path)
+        ) {
+          hist.index = stateIdx;
+          return;
+        }
+      }
+      // Sudah di langkah saat ini (re-render / restore / reload halaman
+      // yang sama) — tidak ada langkah baru.
+      const cur = hist.index >= 0 ? hist.entries[hist.index] : undefined;
+      if (
+        cur &&
+        cur.tabId === tab.id &&
+        cur.kind === tab.kind &&
+        cur.host === tab.host &&
+        samePath(cur.path, tab.path)
+      ) {
+        return;
+      }
+      // Navigasi segar yang terkonfirmasi: append ke mirror dan TANDAI
+      // entri joint saat ini (entri navigasi iframe itu sendiri) dengan
+      // idx barunya. replaceState — bukan pushState — supaya tidak ada
+      // entri joint kedua untuk langkah ini.
+      hist.entries = hist.entries.slice(0, hist.index + 1);
+      hist.entries.push({
+        tabId: tab.id,
+        kind: tab.kind,
+        host: tab.host,
+        path: tab.path,
+      });
+      hist.index = hist.entries.length - 1;
+      try {
+        window.history.replaceState(
+          { __pijarOuter: true, idx: hist.index },
+          "",
+        );
+      } catch {
+        // replaceState gagal — mirror tetap benar, hanya penanda
+        // state-nya hilang (Back ke entri ini jadi tanpa popstate).
+      }
+    },
+    [],
+  );
+
+  /** Debounce timer for address-bar staging. */
+  const stageTimerRef = useRef<number | null>(null);
+
   /** Apply a path reported by an iframe (postMessage or location poll) to
    *  its tab, honouring the P1-5 pending-nav guard (FIX-NAV-GUARD-WORKER.md):
    *  a report from the still-living OLD document (`from`) means the
    *  user-requested navigation has not committed yet — it is in flight, not
    *  stale — and is ignored up to PENDING_NAV_IN_FLIGHT_MS, so a slow
-   *  first-fetch relay can never revert the tab mid-flight. A report from a
-   *  third location means the navigation already committed elsewhere
-   *  (upstream redirect relayed through) and is applied at once. When
-   *  `from` was not captured, the PENDING_NAV_GUARD_MS window is the
-   *  backstop for both cases. No-op (and no re-render) when the tab already
-   *  matches the report. */
+   *  first-fetch relay can never revert the tab mid-flight. B2.1: even
+   *  AFTER that cap, a report from the old document is STILL ignored
+   *  (guard kept) — it must never revert the tab to the page that was
+   *  left behind. A report from a third location means the navigation
+   *  already committed elsewhere (upstream redirect relayed through) and
+   *  is applied at once. When `from` was not captured, the
+   *  PENDING_NAV_GUARD_MS window is the backstop for both cases. No-op
+   *  (and no re-render) when the tab already matches the report. */
   const applyReported = useCallback((id: string, reported: Target) => {
     const pending = pendingNavRef.current[id];
     if (pending) {
@@ -446,12 +922,17 @@ export default function Page() {
         delete pendingNavRef.current[id];
       } else if (pending.from && sameTarget(pending.from, reported)) {
         // Dokumen lama masih hidup: navigasi yang diminta belum commit sama
-        // sekali — jangan revert tab. Dibatasi cap agar navigasi yang
-        // benar-benar gagal tidak menahan tab selamanya.
+        // sekali — jangan revert tab.
         if (Date.now() - pending.at < PENDING_NAV_IN_FLIGHT_MS) {
           return false;
         }
-        delete pendingNavRef.current[id];
+        // B2.1: cap habis — laporan LAMA tetap diabaikan dan guard
+        // DIPERTAHANKAN (bukan dihapus): menghapus guard di sini akan
+        // membuat poll berikutnya menerapkan laporan basi dan me-revert
+        // tab.path ke halaman lama. Navigasi yang benar-benar commit akan
+        // melaporkan target (cabang pertama) atau lokasi ketiga (cabang
+        // berikut) dan membersihkan guard dengan sendirinya.
+        return false;
       } else if (pending.from) {
         // Dokumen yang hidup saat ini ada di lokasi ketiga: navigasi sudah
         // commit ke tempat lain (redirect upstream) — bukan dokumen basi.
@@ -469,6 +950,9 @@ export default function Page() {
       cur.host === reported.host &&
       samePath(cur.path, reported.path)
     ) {
+      // Sudah cocok — tetap tandai langkahnya (entri joint mungkin
+      // belum bertanda karena Back cepat sesudah commit).
+      markOuterStep({ id, ...reported });
       return true;
     }
     setTabs((prev) =>
@@ -481,8 +965,35 @@ export default function Page() {
           : t,
       ),
     );
+    // G-04: lokasi live terkonfirmasi — tandai langkah ini di history
+    // outer (basis / adopsi traverse / append + replaceState).
+    markOuterStep({ id, ...reported });
     return true;
-  }, []);
+  }, [markOuterStep]);
+
+  /** G-09 — baca lokasi relay LIVE iframe pengirim langsung dari
+   *  contentWindow-nya (same-origin), sebagai ground truth untuk sebuah
+   *  laporan postMessage. Null bila lokasi tidak bisa dibaca
+   *  (about:blank / sedang unload / cross-origin) — laporan yang tidak
+   *  bisa diverifikasi dibuang, tidak pernah dipercaya. */
+  const readLiveTarget = useCallback(
+    (id: string, frame: HTMLIFrameElement | null): Target | null => {
+      try {
+        const loc = frame?.contentWindow?.location ?? null;
+        if (!loc || loc.href === "about:blank") return null;
+        return parseRelayLocation(
+          loc.pathname,
+          loc.search,
+          loc.hash,
+          tabsRef.current.find((t) => t.id === id)?.path,
+        );
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
 
   // P1-6: pulihkan tab tersimpan sekali setelah mount (di effect, bukan di
   // initializer — lihat catatan di atas soal hidrasi). Dideklarasikan SEBELUM
@@ -493,9 +1004,20 @@ export default function Page() {
     restoredRef.current = true;
     const saved = readPersistedState();
     if (!saved) return;
+    // Selaraskan cap URL dengan mode tersimpan SEBELUM setTabs: bila mode
+    // tersimpan bukan default (mobile), render berikutnya mengubah src dan
+    // iframe me-reload sekali dengan param yang benar (perilaku lama).
+    desktopStampRef.current = saved.desktopMode;
     // FIX-HISTORY-BACK: a restored tab's `src` is recomputed from its
     // synced path (never trusted from storage — old saves have no `src`,
     // and a stored `src` could be stale after in-iframe navigations).
+    // B2.1: saat restore belum ada iframe/live location sama sekali,
+    // jadi path tersimpan adalah lokasi terakhir yang diketahui — dan
+    // justru itulah yang paling segar (disinkron tiap 300 ms dari
+    // iframe, sementara `src` tersimpan hanya berubah saat navigasi
+    // parent). Sumber basi di restore adalah guard-revert yang
+    // merusak tab.path SEBELUM persist — itu sudah dimatikan di
+    // applyReported — jadi recompute dari path di sini sudah benar.
     setTabs(saved.tabs.map((t) => ({ ...t, src: iframeSrc(t, saved.desktopMode) })));
     setActiveId(saved.activeId);
     setDesktopMode(saved.desktopMode);
@@ -511,14 +1033,111 @@ export default function Page() {
       return;
     }
     try {
+      // Instant prefetch: staged tabs are speculative — never persist them.
       window.sessionStorage.setItem(
         PERSIST_KEY,
-        JSON.stringify({ tabs, activeId, desktopMode }),
+        JSON.stringify({
+          tabs: tabs.filter((t) => !t.staged),
+          activeId,
+          desktopMode,
+        }),
       );
     } catch {
       // Storage penuh / mode privat — aplikasi tetap jalan tanpa persistensi.
     }
   }, [tabs, activeId, desktopMode]);
+
+  // PREFETCH SAFETY GATE (RECONCILE 2 Des 2026 — keputusan koordinator
+  // opsi (c)): setiap pemuatan SPEKULATIF (staging address-bar, warm tab
+  // latar) harus lolos isSafeToPrefetch (lib/prefetch-safety.ts) —
+  // default-deny: hanya shell login portal, aset statis ber-fingerprint,
+  // dan halaman publik generik yang boleh dimuat lebih awal; relay ujian,
+  // /cbt/, API Pijar pasca-login, dan halaman auth/aksi TIDAK PERNAH.
+  // Gate dinilai pada URL relay TANPA param internal __pijar_desktop
+  // (blocklist safety menolak URL yang masih mengandung param itu —
+  // param harus di-strip dulu, karena proxy/shim juga me-strip-nya
+  // sebelum request upstream). Navigasi EKSPLISIT user (klik, aktivasi
+  // tab, restore) TIDAK digerbangi — hanya staging/warm spekulatif.
+  const gateUrlForRelay = (relayUrl: string): string => {
+    try {
+      const u = new URL(relayUrl, "http://localhost");
+      u.searchParams.delete("__pijar_desktop");
+      return `${u.pathname}${u.search}${u.hash}`;
+    } catch {
+      return relayUrl;
+    }
+  };
+
+  // SUSPEND_WHEN_EXAM_TAB_OPEN (PREFETCH_RUNTIME_RULES di
+  // lib/prefetch-safety.ts): selama ada SATU SAJA tab ujian terbuka,
+  // SEMUA pemuatan spekulatif mati — bahkan yang allowlisted.
+  const hasExamTabOpen = (): boolean =>
+    tabsRef.current.some((t) =>
+      isExamTarget({ kind: t.kind, host: t.host, path: t.path }),
+    );
+
+  // Instant prefetch — idle warm-up of restored background tabs (see
+  // lib/prefetch.ts): deferred iframes get their src staggered once the
+  // app has been idle for a moment, so switching to them later is a
+  // display toggle, not a cold load. Skipped entirely while ANY exam tab
+  // is open, and each tab must ALSO pass the safety gate below — no
+  // speculative traffic during an exam, and no speculative traffic to
+  // Pijar API pages (beranda/nilai/tugas mem-boot SPA yang memanggil
+  // API-nya sendiri). Exam tabs are never deferred in the first place
+  // (see readPersistedState).
+  useEffect(() => {
+    let cancelled = false;
+    const timers: number[] = [];
+    const warm = () => {
+      if (cancelled) return;
+      const cur = tabsRef.current;
+      // SUSPEND_WHEN_EXAM_TAB_OPEN: any exam tab open suspends all
+      // speculative warming (not just when the exam tab is active).
+      if (
+        cur.some((t) =>
+          isExamTarget({ kind: t.kind, host: t.host, path: t.path }),
+        )
+      ) {
+        return;
+      }
+      const deferred = cur.filter(
+        (t) =>
+          t.deferred &&
+          !t.staged &&
+          !isExamTarget({ kind: t.kind, host: t.host, path: t.path }) &&
+          // Safety gate: only allowlisted relay URLs warm in the
+          // background. The desktop param is stripped before gating, so
+          // the verdict does not depend on the mode value used here.
+          isSafeToPrefetch(
+            gateUrlForRelay(
+              relayUrlForTab(
+                { kind: t.kind, host: t.host, path: t.path },
+                desktopMode,
+              ),
+            ),
+          ),
+      );
+      deferred.forEach((t, i) => {
+        timers.push(
+          window.setTimeout(
+            () => {
+              if (cancelled) return;
+              setTabs((prev) =>
+                prev.map((x) => (x.id === t.id ? { ...x, deferred: false } : x)),
+              );
+            },
+            i * IDLE_WARM_STAGGER_MS,
+          ),
+        );
+      });
+    };
+    const t = window.setTimeout(warm, IDLE_WARM_DELAY_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+      timers.forEach((x) => window.clearTimeout(x));
+    };
+  }, []);
 
   // Toast singkat (salin alamat, toggle mode desktop, ...).
   const showToast = useCallback((msg: string) => {
@@ -554,6 +1173,13 @@ export default function Page() {
       ? Math.max(1, Math.round(viewportHeight / desktopScale))
       : undefined;
 
+  /** INSTANT-PAINT: true begitu React selesai mengukur area konten
+   *  (useLayoutEffect di atas). Sebelum itu (SSR / pra-hidrasi), JANGAN
+   *  emit inline width/height/transform yang salah (dulu: stage 1280px +
+   *  tanpa scale di HP 360px) — biarkan CSS memakai variabel --ip-* dari
+   *  skrip pra-paint di layout, yang sudah benar sejak paint pertama. */
+  const measured = viewportWidth > 0 && viewportHeight > 0;
+
   // Ukur area konten untuk faktor scale + tinggi layout (termasuk rotasi/resize).
   // Resize-poll fix (PERF-BASELINE.md R2/R3/R5/R7 + lubang resize-poll):
   // ini HARUS useLayoutEffect, bukan useEffect. Dengan useEffect,
@@ -576,8 +1202,26 @@ export default function Page() {
     const el = scrollRef.current;
     if (!el) return;
     const update = () => {
-      setViewportWidth(el.clientWidth);
-      setViewportHeight(el.clientHeight);
+      const vw = el.clientWidth;
+      const vh = el.clientHeight;
+      setViewportWidth(vw);
+      setViewportHeight(vh);
+      // Sinkronkan --ip-scale dengan lebar viewport saat ini, memakai
+      // derivasi yang sama persis dengan skrip pra-paint di layout.tsx
+      // (sc = dm ? Math.min(1, vw/1280) : 1; dm lewat desktopModeRef
+      // supaya nilainya live, bukan closure awal effect ini) dan dengan
+      // desktopScale di atas — keduanya identik secara numerik untuk
+      // semua vw (layoutWidth = max(1280, vw) saat chromeHidden pun
+      // menghasilkan min(1, vw/1280) yang sama). Tanpa ini --ip-scale
+      // macet di nilai saat load (mis. 0.28125 dari 360px): saat resize
+      // ke >=1280px, inline transform dihapus (scale == 1) lalu fallback
+      // CSS scale(var(--ip-scale)) mengambil alih dengan nilai basi
+      // sehingga frame tetap ter-render selebar viewport lama.
+      const sc =
+        desktopModeRef.current && vw > 0
+          ? Math.min(1, vw / DESKTOP_WIDTH)
+          : 1;
+      document.documentElement.style.setProperty("--ip-scale", String(sc));
     };
     update();
     const ro = new ResizeObserver(update);
@@ -592,6 +1236,37 @@ export default function Page() {
     }
   }, [activeTab]);
 
+  // G-04 (desain ulang): Back/Forward browser menyusuri entri joint yang
+  // sudah ditandai markOuterStep. Restorasi joint SUDAH menaruh iframe di
+  // halaman yang benar — handler TIDAK PERNAH me-traverse iframe
+  // (traverse delta di desain lama overshoot: popstate menyala SETELAH
+  // joint memindahkan iframe). Handler hanya mengadopsi index mirror +
+  // pindah tab bila entri milik tab lain. Poll 300 ms menyinkronkan pill
+  // dari lokasi live; markOuterStep mengadopsi via stateIdx (tanpa push
+  // baru). Entri tanpa marker (state null — sebelum entri basis, atau
+  // entri load awal) berarti pengguna mundur keluar dari aplikasi —
+  // biarkan browser pergi, seperti browser biasa.
+  useEffect(() => {
+    function onPopState(e: PopStateEvent) {
+      const st = e.state as { __pijarOuter?: unknown; idx?: unknown } | null;
+      if (!st || st.__pijarOuter !== true || typeof st.idx !== "number") return;
+      const hist = outerHistRef.current;
+      const targetIdx = st.idx;
+      if (targetIdx < 0 || targetIdx >= hist.entries.length) return;
+      const target = hist.entries[targetIdx];
+      if (!target) return;
+      hist.index = targetIdx;
+      if (target.tabId !== activeIdRef.current) {
+        // Entri milik tab lain: tampilkan tab itu. Iframe-nya sudah
+        // dipulihkan joint ke halaman entri tersebut.
+        if (!tabsRef.current.some((t) => t.id === target.tabId)) return;
+        setActiveId(target.tabId);
+      }
+    }
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
   // The bridge shim inside the iframe postMessages its path on every
   // History API navigation; match the message to its tab via event.source.
   // Pijar pages report a virtual Pijar path; generic pages report /web/<host>/...
@@ -601,33 +1276,116 @@ export default function Page() {
   // bukan pesan basi (guard ada di applyReported, FIX-NAV-GUARD-WORKER.md).
   // P2-1: hanya terima pesan dari origin aplikasi sendiri — halaman dalam
   // iframe adalah same-origin, jadi pesan lintas origin tidak pernah sah.
+  // G-09: same-origin saja TIDAK CUKUP — SEMUA halaman relay (situs
+  // arbitrer lewat /web/, skrip pihak ketiga di dalamnya) adalah
+  // same-origin dan bisa postMessage ke parent. Karena itu, selain origin
+  // + event.source yang dicocokkan ke iframe yang dikenal, laporan
+  // `pijar-nav` hanya dipercaya bila cocok dengan lokasi LIVE iframe
+  // pengirim (dibaca langsung parent via readLiveTarget), dan
+  // `pijar-open-tab` hanya diterima bila pengirim sedang menampilkan
+  // halaman relay. Pesan dari origin lain ditolak tanpa kecuali.
+  // Kontrak `pijar-open-tab` (shim hash c289ed1cfa35): shim mengirim
+  // {type:"pijar-open-tab", path:"/pijar-api/exam/..." | "/web/<host>/..."}
+  // saat sebuah link harus dibuka sebagai TAB BARU di dalam web (mis.
+  // tombol "Mulai Asesmen" yang membuka exam.pijarsekolah.id/cbt/<uuid>).
+  // Parent membuka tab baru itu, menjadikannya aktif, dan WAJIB membalas
+  // {type:"pijar-open-tab-ack", path:<path yang sama persis>} ke iframe
+  // pengirim — shim menunggu ack ~300 ms; tanpa ack, shim fallback ke
+  // location.assign same-frame sehingga terjadi double-navigate (tab baru
+  // terbuka DAN tab lama ikut pindah ke path yang sama).
   useEffect(() => {
     function onMessage(e: MessageEvent) {
       if (e.origin !== window.location.origin) return;
       const data = e.data as { type?: unknown; path?: unknown } | null;
-      if (!data || data.type !== "pijar-nav" || typeof data.path !== "string") return;
-      const rawPath = data.path;
+      if (!data || typeof data.type !== "string") return;
+      // Cari iframe pengirim (untuk pijar-nav maupun pijar-open-tab).
+      let senderId: string | null = null;
+      let senderFrame: HTMLIFrameElement | null = null;
       for (const [id, frame] of Object.entries(iframeRefs.current)) {
         if (frame && frame.contentWindow === e.source) {
-          // Normalisasi dulu: satu bentuk {kind, host, path} untuk guard + update.
-          let reported: Target;
-          if (rawPath.startsWith(`${WEB_PREFIX}/`)) {
-            const rest = rawPath.slice(WEB_PREFIX.length + 1);
-            const slash = rest.indexOf("/");
-            const host = slash === -1 ? rest : rest.slice(0, slash);
-            const path = slash === -1 ? "/" : rest.slice(slash);
-            reported = { kind: "web", host, path };
-          } else {
-            reported = { kind: "pijar", host: "", path: normalisePijarPath(rawPath) };
-          }
-          applyReported(id, reported);
+          senderId = id;
+          senderFrame = frame;
           break;
+        }
+      }
+      if (!senderId || !senderFrame) return;
+      if (data.type === "pijar-nav" && typeof data.path === "string") {
+        const rawPath = data.path;
+        // Normalisasi dulu: satu bentuk {kind, host, path} untuk guard + update.
+        let reported: Target;
+        if (rawPath.startsWith(`${WEB_PREFIX}/`)) {
+          const rest = rawPath.slice(WEB_PREFIX.length + 1);
+          const slash = rest.indexOf("/");
+          const host = slash === -1 ? rest : rest.slice(0, slash);
+          const path = slash === -1 ? "/" : rest.slice(slash);
+          reported = { kind: "web", host, path };
+        } else {
+          // Shim mengirim pathname+search — pada tab exam, pathname itu
+          // hasil-strip (/cbt/..., /login, /logout): petakan kembali ke
+          // relay exam berdasarkan tab pengirim, supaya pill + judul
+          // menampilkan exam.pijarsekolah.id/... bukan siswa.../cbt/....
+          const rawPathname = rawPath.split("?")[0]?.split("#")[0] ?? "";
+          const senderTab = tabsRef.current.find((t) => t.id === senderId);
+          const exam = examRelayPath(senderTab?.path, rawPathname);
+          reported = exam
+            ? {
+                kind: "pijar",
+                host: "",
+                path: exam + rawPath.slice(rawPathname.length),
+              }
+            : { kind: "pijar", host: "", path: normalisePijarPath(rawPath) };
+        }
+        // G-09 (trust boundary): same-origin saja tidak membuktikan apa-apa
+        // — halaman relay mana pun bisa memalsukan path ini. Laporan hanya
+        // dipercaya bila cocok dengan lokasi LIVE iframe pengirim, dibaca
+        // langsung oleh parent: pijar-nav palsu yang mengklaim path lain
+        // dibuang. Shim melaporkan pathname+search (tanpa hash), jadi
+        // lokasi live dibandingkan tanpa hash. Laporan sah yang tiba
+        // setelah halaman sudah pindah lagi juga dibuang — poll lokasi
+        // 300 ms menyinkronkan ulang pill dari lokasi live, jadi worst
+        // case-nya hanya pill tertinggal sesaat.
+        const live = readLiveTarget(senderId, senderFrame);
+        if (!live) return;
+        if (
+          reported.kind !== live.kind ||
+          reported.host !== live.host ||
+          !samePath(stripHash(reported.path), stripHash(live.path))
+        ) {
+          return;
+        }
+        applyReported(senderId, reported);
+      } else if (data.type === "pijar-open-tab" && typeof data.path === "string") {
+        const rawPath = data.path;
+        const target = targetFromRelayPath(rawPath);
+        // Prefix di luar relay (/pijar-api/, /web/, /pijar/) -> abaikan,
+        // tanpa ack (shim fallback same-frame seperti biasa).
+        if (!target) return;
+        // G-09 (trust boundary): pengirim harus benar-benar sedang
+        // menampilkan halaman relay — pesan dari frame about:blank /
+        // sedang unload / lolos bukan berasal dari halaman yang sedang
+        // dilihat pengguna, jadi tidak ada tab yang dibuka untuknya
+        // (shim lalu fallback ke navigasi same-frame, jadi link tetap
+        // sampai).
+        if (!readLiveTarget(senderId, senderFrame)) return;
+        const tab = newTab(target.path, target.kind, target.host, desktopMode);
+        setTabs((prev) => [...prev, tab]);
+        setActiveId(tab.id);
+        // Ack SEGERA setelah tab baru dibuat — ke contentWindow iframe
+        // pengirim, origin sama. Tanpa ini shim double-navigate.
+        try {
+          senderFrame.contentWindow?.postMessage(
+            { type: "pijar-open-tab-ack", path: rawPath },
+            window.location.origin,
+          );
+        } catch {
+          // Ack gagal terkirim — shim akan fallback same-frame; tab baru
+          // tetap terbuka, jadi tidak ada kehilangan navigasi.
         }
       }
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [applyReported]);
+  }, [applyReported, desktopMode, readLiveTarget]);
 
   // Known issue (FIX-FAKE-ALL-DETECT-REPORT.md §11): tab.path basi ~3 dtk
   // setelah klik link di dalam iframe bila halamannya MPA (mis. Wikipedia)
@@ -647,41 +1405,373 @@ export default function Page() {
   // (applyReported):
   //  (a) onLoad iframe — navigasi penuh (MPA reload) tersinkron saat commit,
   //      tanpa menunggu tick poll;
-  //  (b) poll tiap 300 ms pada tab aktif — backstop untuk navigasi
-  //      history.pushState/replaceState yang tidak me-reload iframe.
-  // applyReported tidak me-render ulang bila tab sudah cocok, jadi poll ini
-  // murah. Draft address bar tidak terganggu: effect sinkronisasi alamat
-  // hanya menulis bila input tidak sedang difokuskan.
+  //  (b) poll tiap 300 ms pada SEMUA tab (B2.4) — backstop untuk navigasi
+  //      history.pushState/replaceState yang tidak me-reload iframe. Dulu
+  //      hanya tab aktif yang di-poll: tab ujian non-aktif yang bernavigasi
+  //      sendiri tetap basi sampai diaktifkan, dan path basi itu meracuni
+  //      toggle mode desktop / restore. applyReported tidak me-render
+  //      ulang bila tab sudah cocok, jadi poll ini murah.
+  //      Draft address bar tidak terganggu: effect sinkronisasi alamat
+  //      hanya menulis bila input tidak sedang difokuskan.
+  //  B2.5: seluruh pembacaan Location (href/pathname/search/hash) ada DI
+  //  DALAM try — pada iframe cross-origin, membaca properti Location
+  //  melempar SecurityError. Dulu `loc.href` dibaca di luar try sehingga
+  //  sync cross-origin melempar tanpa tertangkap; sekarang kegagalan
+  //  beruntun menandai tab "di luar web" di pill alamat (lihat
+  //  crossOriginFailsRef / outsideWebIds di atas).
   const syncTabFromFrame = useCallback(
     (id: string, frame: HTMLIFrameElement | null) => {
       if (!frame) return;
-      let loc: Location | null = null;
       try {
-        loc = frame.contentWindow?.location ?? null;
+        const loc = frame.contentWindow?.location ?? null;
+        if (!loc || loc.href === "about:blank") {
+          // Belum termuat / sedang unload — netral, bukan cross-origin.
+          crossOriginFailsRef.current[id] = 0;
+          return;
+        }
+        const reported = parseRelayLocation(
+          loc.pathname,
+          loc.search,
+          loc.hash,
+          // Konteks tab untuk pemetaan exam-strip (lihat parseRelayLocation).
+          tabsRef.current.find((t) => t.id === id)?.path,
+        );
+        if (!reported) return;
+        // Sinkronisasi berhasil — tab ini same-origin.
+        crossOriginFailsRef.current[id] = 0;
+        // G-01: sinkronisasi sukses = episode lolos selesai — reset hitung
+        // pemulihan dan bersihkan penanda di luar web.
+        recoveryCountRef.current[id] = 0;
+        delete outsideWebIdsRef.current[id];
+        delete outsideSinceRef.current[id];
+        setOutsideWebIds((prev) => {
+          if (!prev[id]) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        applyReported(id, reported);
       } catch {
-        return; // Cross-origin / sedang unload — biarkan tab apa adanya.
+        // Cross-origin / sedang unload: satu gagal bisa jadi transien,
+        // jadi penanda baru muncul setelah 3 gagal beruntun (~900 ms).
+        const n = (crossOriginFailsRef.current[id] ?? 0) + 1;
+        crossOriginFailsRef.current[id] = n;
+        if (n >= 3) {
+          // G-01: catat kapan tab PERTAMA KALI terdeteksi di luar web
+          // (untuk masa tenggang pemulihan).
+          if (!outsideWebIdsRef.current[id]) {
+            outsideWebIdsRef.current[id] = true;
+            outsideSinceRef.current[id] = Date.now();
+          }
+          setOutsideWebIds((prev) =>
+            prev[id] ? prev : { ...prev, [id]: true },
+          );
+        }
       }
-      if (!loc || loc.href === "about:blank") return;
-      let reported: Target | null = null;
-      try {
-        reported = parseRelayLocation(loc.pathname, loc.search);
-      } catch {
-        return;
-      }
-      if (reported) applyReported(id, reported);
     },
     [applyReported],
   );
+  /** INSTANT-PAINT: tandai tab siap begitu dokumen di dalam iframe
+   *  benar-benar menampilkan konten (input/tombol/tautan atau teks) —
+   *  bukan sekadar event load (SPA Pijar masih boot ~detik setelah load,
+   *  dan halaman putihnya tidak ada bedanya dengan iframe kosong).
+   *  Batas atas: 5 dtk setelah load, skeleton dilepas apa pun isinya,
+   *  supaya halaman yang memang nyaris tanpa konten tidak tertutup
+   *  selamanya. Hanya tab aktif yang diperiksa; tab lain sudah siap
+   *  atau diperiksa saat menjadi aktif. */
+  const checkContentReady = useCallback(
+    (id: string, frame: HTMLIFrameElement | null) => {
+      const tab = tabsRef.current.find((t) => t.id === id);
+      if (!tab) return;
+      const key = `${tab.id}:${tab.reloadKey}`;
+      if (readyByTabRef.current[id] === key) return;
+      let ready = false;
+      try {
+        const doc = frame?.contentDocument;
+        if (doc?.body) {
+          ready =
+            doc.querySelector("input,button,select,textarea,a[href]") !== null ||
+            doc.body.innerText.trim().length > 20;
+        }
+      } catch {
+        return; // Cross-origin / sedang unload — biarkan apa adanya.
+      }
+      if (!ready) {
+        const loadedAt = loadedAtRef.current[key];
+        if (loadedAt !== undefined && Date.now() - loadedAt > 5000) ready = true;
+      }
+      if (!ready) return;
+      setReadyByTab((prev) =>
+        prev[id] === key ? prev : { ...prev, [id]: key },
+      );
+    },
+    [],
+  );
   useEffect(() => {
     const timer = window.setInterval(() => {
-      syncTabFromFrame(activeId, iframeRefs.current[activeId] ?? null);
+      for (const tab of tabsRef.current) {
+        syncTabFromFrame(tab.id, iframeRefs.current[tab.id] ?? null);
+      }
+      // INSTANT-PAINT: only the active tab is probed; other tabs are
+      // already ready or probed when they become active.
+      checkContentReady(activeId, iframeRefs.current[activeId] ?? null);
     }, 300);
     return () => window.clearInterval(timer);
-  }, [activeId, syncTabFromFrame]);
+  }, [activeId, syncTabFromFrame, checkContentReady]);
+
+  // Instant prefetch — activate a tab, clearing its deferred flag first
+  // so a restored background tab starts loading the moment it is opened.
+  // No-op setTabs when the tab is already eager (avoids an extra render).
+  const activateTab = useCallback((id: string) => {
+    const t = tabsRef.current.find((x) => x.id === id);
+    if (t && t.deferred) {
+      setTabs((prev) =>
+        prev.map((x) => (x.id === id ? { ...x, deferred: false } : x)),
+      );
+    }
+    setActiveId(id);
+  }, []);
+
+  // Instant prefetch — warm one deferred tab now (hover/focus on its
+  // switcher row). No-op for eager tabs. SAFETY GATE (opsi c): warming
+  // is speculative, so it is suspended while any exam tab is open and
+  // only runs for allowlisted relay URLs. Activating the tab (click)
+  // is an explicit user action and is NOT gated (see activateTab).
+  const warmTab = useCallback(
+    (id: string) => {
+      const t = tabsRef.current.find((x) => x.id === id);
+      if (!t || !t.deferred) return;
+      if (hasExamTabOpen()) return;
+      if (
+        !isSafeToPrefetch(gateUrlForRelay(relayUrlForTab(t, desktopMode)))
+      ) {
+        return;
+      }
+      setTabs((prev) =>
+        prev.map((x) => (x.id === id ? { ...x, deferred: false } : x)),
+      );
+    },
+    [desktopMode],
+  );
+
+  // Instant prefetch — drop the staged tab, if any (its target is stale,
+  // denied, or the user navigated elsewhere).
+  const dropStaged = useCallback(
+    (reason: string) => {
+      const staged = tabsRef.current.find((t) => t.staged);
+      if (!staged) return;
+      const key = relayUrlForTab(staged, desktopMode);
+      clearStagedAt(key);
+      recordPrefetchEvent("dropped", key, reason);
+      setTabs((prev) => prev.filter((t) => !t.staged));
+    },
+    [desktopMode],
+  );
+
+  // Instant prefetch — stage the address-bar target in a hidden background
+  // tab (max one staged tab; a previous stage is replaced). The staged
+  // iframe loads the target early; Enter adopts it instead of reloading.
+  // SAFETY GATE (opsi c): isPrefetchable (target-level) AND
+  // isSafeToPrefetch (relay-URL-level, default-deny) must BOTH pass, and
+  // staging is suspended while any exam tab is open. The strictest wins.
+  const stageForDraft = useCallback(
+    (draft: string) => {
+      const target = resolveAddress(draft);
+      const chk = isPrefetchable(target);
+      if (!chk.ok) {
+        dropStaged(chk.reason);
+        return;
+      }
+      if (hasExamTabOpen()) {
+        dropStaged("exam tab open — prefetch suspended");
+        return;
+      }
+      const key = relayUrlForTab(target, desktopMode);
+      const verdict = classifyPrefetch(gateUrlForRelay(key));
+      if (!verdict.allowed) {
+        dropStaged(
+          `prefetch safety gate (${verdict.category}): ${verdict.reason}`,
+        );
+        return;
+      }
+      const cur = tabsRef.current;
+      const active = cur.find((t) => t.id === activeIdRef.current) ?? cur[0];
+      if (active && targetsEqual(active, target)) {
+        dropStaged("same as active tab");
+        return;
+      }
+      if (cur.some((t) => t.staged && targetsEqual(t, target))) return;
+      // Staging = dokumen baru: cap mode saat ini ke URL-nya.
+      desktopStampRef.current = desktopMode;
+      const tab = newTab(
+        target.path,
+        target.kind,
+        target.host,
+        desktopStampRef.current,
+      );
+      markStaged(key);
+      recordPrefetchEvent("staged", key, chk.reason);
+      setTabs((prev) => [
+        ...prev.filter((t) => !t.staged),
+        { ...tab, staged: true },
+      ]);
+    },
+    [dropStaged, desktopMode],
+  );
+
+  const scheduleStage = useCallback(
+    (draft: string) => {
+      if (stageTimerRef.current !== null) {
+        window.clearTimeout(stageTimerRef.current);
+      }
+      stageTimerRef.current = window.setTimeout(
+        () => stageForDraft(draft),
+        STAGE_DEBOUNCE_MS,
+      );
+    },
+    [stageForDraft],
+  );
+
+  // G-01 (mitigasi parent — DETEKSI + PEMULIHAN): intersepsi location.*
+  // di non-Chromium mustahil dari shim (properti location non-configurable,
+  // tanpa sinyal destinasi), jadi yang tersisa adalah mengembalikan tab
+  // yang lolos. Bila sebuah tab Pijar/exam terdeteksi cross-origin
+  // (badge "DI LUAR WEB") dan tetap di luar web melewati masa tenggang
+  // OUTSIDE_GRACE_MS, parent me-remount iframenya kembali ke path relay
+  // terakhir yang diketahui (tab.path — tidak pernah ditulis oleh laporan
+  // cross-origin, jadi itulah halaman relay terakhir yang sah) dan
+  // menampilkan penanda "DIKEMBALIKAN KE WEB". Syarat pemulihan:
+  //  - HANYA tab Pijar/exam (path /pijar/* atau /pijar-api/*) — tab web
+  //    generik dibiarkan di luar web (halaman asing memang boleh
+  //    cross-origin; yang dilindungi adalah sesi Pijar/exam);
+  //  - TIDAK ADA navigasi yang dipicu user sedang berjalan untuk tab itu
+  //    (pendingNav segar < PENDING_NAV_GUARD_MS) — src tidak disentuh
+  //    selama pengguna sedang menavigasi;
+  //  - MAKS 3 pemulihan beruntun tanpa sinkronisasi sukses di antaranya —
+  //    halaman yang lolos lagi di setiap load tidak di-remount tanpa henti
+  //    (pengguna tetap bisa memulihkan manual lewat Muat ulang).
+  // Masa tenggang melindungi navigasi sah yang sebentar cross-origin
+  // (mis. hop singkat lalu kembali): selama tenggang, sinkronisasi yang
+  // sukses membersihkan penanda dan pemulihan tidak pernah jalan.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      for (const tab of tabsRef.current) {
+        const since = outsideSinceRef.current[tab.id];
+        if (!since) continue;
+        if (now - since < OUTSIDE_GRACE_MS) continue;
+        if (
+          !tab.path.startsWith("/pijar/") &&
+          !tab.path.startsWith("/pijar-api/")
+        ) {
+          continue;
+        }
+        const pending = pendingNavRef.current[tab.id];
+        if (pending && now - pending.at < PENDING_NAV_GUARD_MS) continue;
+        const count = recoveryCountRef.current[tab.id] ?? 0;
+        if (count >= MAX_AUTO_RECOVERIES) continue;
+        recoveryCountRef.current[tab.id] = count + 1;
+        delete outsideSinceRef.current[tab.id];
+        delete outsideWebIdsRef.current[tab.id];
+        crossOriginFailsRef.current[tab.id] = 0;
+        setOutsideWebIds((prev) => {
+          if (!prev[tab.id]) return prev;
+          const next = { ...prev };
+          delete next[tab.id];
+          return next;
+        });
+        // Remount paksa (reloadKey+1): src tab sudah menunjuk relay, tapi
+        // iframe telah bernavigasi pergi — tanpa remount, React tidak
+        // menerapkan ulang src yang sama.
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tab.id
+              ? {
+                  ...t,
+                  src: iframeSrc(t, desktopModeRef.current),
+                  reloadKey: t.reloadKey + 1,
+                }
+              : t,
+          ),
+        );
+        // Penanda kecil: tab ini baru saja dikembalikan ke dalam web.
+        setReturnedToWeb((prev) => ({ ...prev, [tab.id]: now }));
+        const prevTimer = returnedTimersRef.current[tab.id];
+        if (prevTimer) window.clearTimeout(prevTimer);
+        returnedTimersRef.current[tab.id] = window.setTimeout(() => {
+          setReturnedToWeb((prev) => {
+            if (!prev[tab.id]) return prev;
+            const next = { ...prev };
+            delete next[tab.id];
+            return next;
+          });
+        }, RETURNED_BADGE_MS);
+        showToast("Halaman dikembalikan ke dalam web");
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [showToast]);
 
   const navigateActive = useCallback(
-    (raw: string) => {
+    (raw: string, opts?: { forceReload?: boolean }) => {
+      if (stageTimerRef.current !== null) {
+        window.clearTimeout(stageTimerRef.current);
+        stageTimerRef.current = null;
+      }
       const target = resolveAddress(raw);
+      // Navigasi baru = dokumen baru: cap mode saat ini ke URL-nya.
+      // (INSTANT-MOBILE desktopStampRef; diletakkan di sini — tepat
+      // setelah resolve, sebelum blok capture `from` di bawah — supaya
+      // `src` yang dibangun di bawah memakai cap yang baru.)
+      desktopStampRef.current = desktopMode;
+      // Instant prefetch — optimistic navigation: a staged tab for this
+      // exact target is simply ACTIVATED (its document is already loaded
+      // or loading), no iframe reload, no spinner. If the tab the user
+      // typed in is still the untouched login page, it is closed so the
+      // tab count stays stable; a tab with real content is kept.
+      const staged = tabsRef.current.find(
+        (t) => t.staged && targetsEqual(t, target),
+      );
+      if (staged) {
+        const key = relayUrlForTab(target, desktopMode);
+        const waitedMs = takeStagedAt(key);
+        recordPrefetchEvent(
+          "adopted",
+          key,
+          `waited=${waitedMs ?? -1}ms`,
+        );
+        // P1-5: guard the staged tab the same way as a user navigation —
+        // a stale pijar-nav from its previous document must not clobber it.
+        // `from: null` — tab staged tidak punya dokumen sebelumnya, jadi
+        // jendela PENDING_NAV_GUARD_MS menjadi backstop.
+        pendingNavRef.current[staged.id] = { ...target, at: Date.now(), from: null };
+        setTabs((prev) => {
+          const prevActive = prev.find((t) => t.id === activeIdRef.current);
+          let next = prev.map((t) =>
+            t.id === staged.id ? { ...t, staged: false } : t,
+          );
+          if (
+            prevActive &&
+            prevActive.id !== staged.id &&
+            isPristineLoginTab(prevActive, LOGIN_PATH)
+          ) {
+            next = next.filter((t) => t.id !== prevActive.id);
+          }
+          return next;
+        });
+        setActiveId(staged.id);
+        setAddrDraft(
+          displayAddress({
+            id: "",
+            kind: target.kind,
+            host: target.host,
+            path: target.path,
+            reloadKey: 0,
+            src: "",
+          }),
+        );
+        return;
+      }
       // P1-5 / FIX-NAV-GUARD: tandai navigasi yang diminta user, beserta
       // lokasi dokumen yang SEDANG tampil di iframe (`from`, dibaca dari
       // contentWindow — bukan dari tab tercatat, yang bisa saja belum
@@ -693,12 +1783,37 @@ export default function Page() {
         const frame = iframeRefs.current[activeId];
         const loc = frame?.contentWindow?.location ?? null;
         if (loc && loc.href !== "about:blank") {
-          from = parseRelayLocation(loc.pathname, loc.search);
+          from = parseRelayLocation(
+            loc.pathname,
+            loc.search,
+            loc.hash,
+            // Konteks tab untuk pemetaan exam-strip.
+            tabsRef.current.find((t) => t.id === activeId)?.path,
+          );
         }
       } catch {
         // Cross-origin / sedang unload — from null, jendela guard jadi backstop.
       }
       pendingNavRef.current[activeId] = { ...target, at: Date.now(), from };
+      // B2.2: submit eksplisit dari address bar SELALU navigasi/reload ke
+      // target meski src identik — naikkan reloadKey bila src baru sama
+      // dengan src saat ini, supaya iframe me-remount (key berubah).
+      // Tanpa ini, mengetik ulang URL yang sama adalah no-op dan halaman
+      // error untuk src itu tidak bisa diperbaiki dari address bar.
+      // Navigasi lain (Home, dsb.) tidak memakai forceReload.
+      const newSrc = iframeSrc(target, desktopStampRef.current);
+      crossOriginFailsRef.current[activeId] = 0;
+      // G-01: navigasi user = awal baru untuk tab ini — bersihkan penanda
+      // di luar web + hitung pemulihan.
+      delete outsideWebIdsRef.current[activeId];
+      delete outsideSinceRef.current[activeId];
+      recoveryCountRef.current[activeId] = 0;
+      setOutsideWebIds((prev) => {
+        if (!prev[activeId]) return prev;
+        const next = { ...prev };
+        delete next[activeId];
+        return next;
+      });
       // FIX-HISTORY-BACK: a user-initiated navigation is the one case
       // that moves the iframe — so it also rewrites the tab's stored
       // `src`. In-iframe navigations (link clicks, back/forward) only
@@ -706,17 +1821,24 @@ export default function Page() {
       // untouched, so the parent can never re-navigate the iframe to a
       // stale or duplicate URL.
       setTabs((prev) =>
-        prev.map((t) =>
-          t.id === activeId
-            ? {
-                ...t,
-                kind: target.kind,
-                host: target.host,
-                path: target.path,
-                src: iframeSrc(target, desktopMode),
-              }
-            : t,
-        ),
+        // A stage for another target is now stale — drop it.
+        prev
+          .filter((t) => !t.staged)
+          .map((t) =>
+            t.id === activeId
+              ? {
+                  ...t,
+                  kind: target.kind,
+                  host: target.host,
+                  path: target.path,
+                  src: newSrc,
+                  reloadKey:
+                    opts?.forceReload && newSrc === t.src
+                      ? t.reloadKey + 1
+                      : t.reloadKey,
+                }
+              : t,
+          ),
       );
       setAddrDraft(
         // P2-2: draft alamat harus memakai bentuk tampilan tab (displayAddress),
@@ -737,6 +1859,8 @@ export default function Page() {
   );
 
   const reloadActive = useCallback(() => {
+    // Reload = dokumen baru: cap mode saat ini ke URL-nya.
+    desktopStampRef.current = desktopMode;
     // FIX-HISTORY-BACK: the tab's stored `src` may be stale after
     // in-iframe navigations (link clicks / back / forward never touch
     // it), so a reload must target the page the iframe is ACTUALLY
@@ -748,11 +1872,28 @@ export default function Page() {
       const frame = iframeRefs.current[activeId];
       const loc = frame?.contentWindow?.location ?? null;
       if (loc && loc.href !== "about:blank") {
-        live = parseRelayLocation(loc.pathname, loc.search);
+        live = parseRelayLocation(
+          loc.pathname,
+          loc.search,
+          loc.hash,
+          // Konteks tab untuk pemetaan exam-strip.
+          tabsRef.current.find((t) => t.id === activeId)?.path,
+        );
       }
     } catch {
       // Cross-origin / sedang unload — fall back to the tab's own target.
     }
+    crossOriginFailsRef.current[activeId] = 0;
+    // G-01: reload manual = awal baru untuk tab ini (lihat navigateActive).
+    delete outsideWebIdsRef.current[activeId];
+    delete outsideSinceRef.current[activeId];
+    recoveryCountRef.current[activeId] = 0;
+    setOutsideWebIds((prev) => {
+      if (!prev[activeId]) return prev;
+      const next = { ...prev };
+      delete next[activeId];
+      return next;
+    });
     setTabs((prev) =>
       prev.map((t) => {
         if (t.id !== activeId) return t;
@@ -766,12 +1907,81 @@ export default function Page() {
           kind: target.kind,
           host: target.host,
           path: target.path,
-          src: iframeSrc(target, desktopMode),
+          src: iframeSrc(target, desktopStampRef.current),
           reloadKey: t.reloadKey + 1,
         };
       }),
     );
   }, [activeId, desktopMode]);
+
+  /** G-04: tombol Back/Forward parent — traverse NATIVE history iframe
+   *  (contentWindow.history.back()/forward()), TEPAT SATU langkah joint.
+   *  Tidak pernah menyentuh src/location (FIX-HISTORY-BACK): tujuan
+   *  traverse adalah URL relay/virtual yang sudah dikunjungi.
+   *  Satu langkah cukup karena desain ulang markOuterStep: satu langkah
+   *  web = tepat satu entri joint, jadi satu back()/forward() selalu
+   *  memindahkan satu halaman (helper retry lama DIHAPUS — retry buta
+   *  pada commit lambat justru overshoot: dari B melompati A ke login,
+   *  lalu menembus entri load awal dan menavigasi top frame pergi dari
+   *  aplikasi, terbukti di probe). Di akhir history, panggilan ini
+   *  no-op secara native — KECUALI di langkah pertama: tanpa guard,
+   *  back() dari entri basis mendarat di entri load awal (iframe jadi
+   *  about:blank) dan satu back lagi meninggalkan aplikasi. Karena itu
+   *  Back toolbar no-op bila entri saat ini bukan entri bertanda
+   *  (sudah di/di bawah entri load) atau bila ini entri basis di sesi
+   *  segar (halaman live = halaman basis + basis di-push saat history
+   *  pendek — tidak ada halaman nyata di belakangnya; pasca-reload
+   *  basis di-push ulang lebih jauh, Back tetap diizinkan menuju
+   *  langkah pra-reload). Forward tidak butuh guard: forward()
+   *  di ujung history adalah no-op native dan tidak bisa meninggalkan
+   *  aplikasi. Cross-origin (iframe lolos) melempar SecurityError —
+   *  ditangkap, pengguna diberi tahu. */
+  const goIframeBack = useCallback(() => {
+    const frame = iframeRefs.current[activeId] ?? null;
+    try {
+      const cw = frame?.contentWindow;
+      if (!cw) return;
+      const st = window.history.state as {
+        __pijarOuter?: unknown;
+        idx?: unknown;
+      } | null;
+      const isMarker =
+        st && st.__pijarOuter === true && typeof st.idx === "number";
+      if (!isMarker) return;
+      if (st.idx === 0) {
+        // Di entri basis: mundur hanya bila ada halaman nyata di
+        // belakangnya. Basis sesi segar (baseLenRef <= 3) tidak punya —
+        // back() akan mendarat di entri load awal (iframe blank) dan
+        // satu back lagi meninggalkan aplikasi. Pasca-reload basis
+        // di-push ulang lebih jauh (baseLenRef > 3): langkah pra-reload
+        // ada di belakang, jadi Back diizinkan.
+        const hist = outerHistRef.current;
+        const base = hist.entries[0];
+        const live = readLiveTarget(activeId, frame);
+        const atBase =
+          hist.index === 0 &&
+          !!base &&
+          !!live &&
+          live.kind === base.kind &&
+          live.host === base.host &&
+          samePath(live.path, base.path);
+        if (atBase && baseLenRef.current <= 3) return;
+      }
+      cw.history.back();
+    } catch {
+      showToast("Tidak bisa kembali dari halaman ini");
+    }
+  }, [activeId, showToast, readLiveTarget]);
+  const goIframeForward = useCallback(() => {
+    const frame = iframeRefs.current[activeId] ?? null;
+    try {
+      const cw = frame?.contentWindow;
+      if (!cw) return;
+      cw.history.forward();
+    } catch {
+      showToast("Tidak bisa maju dari halaman ini");
+    }
+  }, [activeId, showToast]);
 
   // Hide / restore the whole Chrome-like UI. The iframes stay mounted (and
   // their sessions alive) — only the toolbar collapses via CSS and a small
@@ -799,7 +2009,8 @@ export default function Page() {
       try {
         frame?.contentWindow?.postMessage(
           { type: "pijar-desktop-mode", desktop: desktopMode },
-          "*",
+          // G-09: target origin eksplisit (same-origin) — jangan "*".
+          window.location.origin,
         );
       } catch {
         // postMessage to the same-origin iframe does not throw usefully.
@@ -808,9 +2019,31 @@ export default function Page() {
     [desktopMode],
   );
 
+  // Kirim mode desktop ke SEMUA iframe yang ter-mount (tanpa reload):
+  // shim menyimpan ke sessionStorage (lihat lib/bridge-shim.ts §8) supaya
+  // navigasi / load dokumen berikutnya di tiap tab memakai mode yang benar.
+  // Dipanggil saat toggle — menggantikan reload paksa semua tab.
+  const broadcastDesktopMode = useCallback((next: boolean) => {
+    for (const frame of Object.values(iframeRefs.current)) {
+      try {
+        frame?.contentWindow?.postMessage(
+          { type: "pijar-desktop-mode", desktop: next },
+          "*",
+        );
+      } catch {
+        // Iframe sedang unload — abaikan.
+      }
+    }
+  }, []);
+
   const openNewTab = useCallback(() => {
-    const tab = newTab(LOGIN_PATH, "pijar", "", desktopMode);
+    // Tab baru = dokumen baru: cap mode saat ini ke URL-nya.
+    desktopStampRef.current = desktopMode;
+    // A stage belongs to the previous tab's draft — it is stale now.
+    dropStaged("new-tab-opened");
+    const tab = newTab(LOGIN_PATH, "pijar", "", desktopStampRef.current);
     setTabs((prev) => [...prev, tab]);
+    setWarmId(activeId);
     setActiveId(tab.id);
     setMenuOpen(false);
     setSwitcherOpen(false);
@@ -820,30 +2053,46 @@ export default function Page() {
     // input element itself is shared across tabs, so it already exists.
     addrInputRef.current?.focus();
     addrInputRef.current?.select();
-  }, [desktopMode]);
+  }, [activeId, desktopMode, dropStaged]);
 
   const closeTab = useCallback(
     (id: string) => {
-      if (tabs.length <= 1) {
-        const fresh = newTab(LOGIN_PATH, "pijar", "", desktopMode);
+      if (id === activeId || id === warmId) setWarmId(null);
+      // Instant prefetch: staged tabs are hidden from the switcher, so
+      // close counts visible tabs only; closing also drops any stage
+      // (next only contains visible tabs).
+      const visible = tabs.filter((t) => !t.staged);
+      if (visible.length <= 1) {
+        // Tab pengganti = dokumen baru: cap mode saat ini ke URL-nya.
+        desktopStampRef.current = desktopMode;
+        const fresh = newTab(LOGIN_PATH, "pijar", "", desktopStampRef.current);
         setTabs([fresh]);
         setActiveId(fresh.id);
         return;
       }
-      const idx = tabs.findIndex((t) => t.id === id);
-      const next = tabs.filter((t) => t.id !== id);
+      const idx = visible.findIndex((t) => t.id === id);
+      const next = visible.filter((t) => t.id !== id);
       setTabs(next);
       if (id === activeId) {
         const fallback = next[Math.max(0, idx - 1)] ?? next[0];
-        setActiveId(fallback.id);
+        activateTab(fallback.id);
       }
     },
-    [tabs, activeId, desktopMode],
+    [tabs, activeId, warmId, desktopMode, activateTab],
   );
 
   // "Real" URL for copy / open-in-browser: displayAddress already maps
   // relay paths back to their upstream host (exam.pijarsekolah.id, ...).
   const realUrl = `https://${displayAddress(activeTab)}`;
+  // B2.5: tab aktif yang iframenya cross-origin (sync gagal beruntun).
+  const isOutsideWeb = !!outsideWebIds[activeTab.id];
+  // G-01: tab aktif baru saja dikembalikan ke dalam web oleh pemulihan otomatis.
+  const wasReturnedToWeb = !!returnedToWeb[activeTab.id];
+
+  /** INSTANT-PAINT: skeleton tampil selama kunci load tab aktif belum
+   *  terkonfirmasi siap (lihat checkContentReady). */
+  const activeLoadKey = `${activeTab.id}:${activeTab.reloadKey}`;
+  const activeReady = readyByTab[activeTab.id] === activeLoadKey;
 
   const copyAddress = useCallback(async () => {
     try {
@@ -868,11 +2117,56 @@ export default function Page() {
         <button
           className="icon-btn"
           type="button"
+          aria-label="Kembali ke halaman sebelumnya"
+          title="Kembali"
+          data-testid="iframe-back"
+          onClick={goIframeBack}
+        >
+          <IconBack />
+        </button>
+        <button
+          className="icon-btn"
+          type="button"
+          aria-label="Maju ke halaman berikutnya"
+          title="Maju"
+          data-testid="iframe-forward"
+          onClick={goIframeForward}
+        >
+          <IconForward />
+        </button>
+        <button
+          className="icon-btn"
+          type="button"
           aria-label="Beranda — kembali ke halaman login"
           title="Beranda"
           onClick={() => navigateActive(LOGIN_PATH)}
         >
           <IconHome />
+        </button>
+
+        {/* REBRAND-V2: brand resmi Pijar di toolbar — mark resmi Pijar
+            (frame favicon resmi) + nama "Pijar Sekolah" di samping logo,
+            "Sekolah" oranye #F69421 seperti wordmark resmi Pijar
+            (lockup "pijar" putih/biru + "sekolah" oranye di header
+            Pijar asli). Klik → kembali ke halaman login (sama seperti
+            tombol Beranda). */}
+        <button
+          className="brand"
+          type="button"
+          aria-label="Pijar Sekolah — kembali ke halaman login"
+          title="Pijar Sekolah"
+          onClick={() => navigateActive(LOGIN_PATH)}
+        >
+          <img
+            className="brand-logo"
+            src="/pijar-logo.png"
+            alt=""
+            width={26}
+            height={26}
+          />
+          <span className="brand-name">
+            Pijar <span className="brand-sekolah">Sekolah</span>
+          </span>
         </button>
 
         <div className="addr-pill">
@@ -896,11 +2190,18 @@ export default function Page() {
               addrFocused.current = false;
               setAddrDraft(displayAddress(activeTab));
             }}
-            onChange={(e) => setAddrDraft(e.target.value)}
+            onChange={(e) => {
+              setAddrDraft(e.target.value);
+              // Instant prefetch: stage the typed target in a hidden tab
+              // (debounced inside scheduleStage).
+              scheduleStage(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 (e.target as HTMLInputElement).blur();
-                navigateActive(addrDraft);
+                // B2.2: submit eksplisit — selalu navigasi/reload meski
+                // src target identik dengan src saat ini.
+                navigateActive(addrDraft, { forceReload: true });
               }
               if (e.key === "Escape") {
                 (e.target as HTMLInputElement).blur();
@@ -908,6 +2209,45 @@ export default function Page() {
             }}
           />
           {desktopMode && <span className="desktop-badge">DESKTOP</span>}
+          {isOutsideWeb && (
+            <span
+              title="Halaman ini lolos ke luar web — alamat di atas mungkin bukan halaman yang sedang tampil"
+              style={{
+                flexShrink: 0,
+                fontSize: 10,
+                fontWeight: 700,
+                letterSpacing: ".04em",
+                color: "#7c2d12",
+                background: "#fdba74",
+                border: "1px solid #ea580c",
+                borderRadius: 999,
+                padding: "2px 7px",
+                whiteSpace: "nowrap",
+              }}
+            >
+              DI LUAR WEB
+            </span>
+          )}
+          {wasReturnedToWeb && (
+            <span
+              title="Halaman ini lolos ke luar web dan sudah dikembalikan ke dalam web"
+              data-testid="returned-to-web"
+              style={{
+                flexShrink: 0,
+                fontSize: 10,
+                fontWeight: 700,
+                letterSpacing: ".04em",
+                color: "#14532d",
+                background: "#86efac",
+                border: "1px solid #16a34a",
+                borderRadius: 999,
+                padding: "2px 7px",
+                whiteSpace: "nowrap",
+              }}
+            >
+              DIKEMBALIKAN KE WEB
+            </span>
+          )}
         </div>
 
         <button
@@ -923,12 +2263,12 @@ export default function Page() {
         <button
           className="icon-btn tab-count"
           type="button"
-          aria-label={`Pengalih tab — ${tabs.length} tab terbuka`}
-          title={`${tabs.length} tab`}
+          aria-label={`Pengalih tab — ${visibleTabs.length} tab terbuka`}
+          title={`${visibleTabs.length} tab`}
           onClick={() => setSwitcherOpen(true)}
         >
           <IconTabs />
-          <span className="badge-num">{tabs.length}</span>
+          <span className="badge-num">{visibleTabs.length}</span>
         </button>
 
         <button
@@ -951,9 +2291,16 @@ export default function Page() {
         <div
           className="scale-stage"
           style={
-            desktopMode
+            desktopMode && measured
               ? {
-                  width: Math.round(desktopLayoutWidth * desktopScale) || undefined,
+                  // Sebelum pengukuran pertama (viewportWidth 0) jangan
+                  // tulis lebar 1280px: CSS (.desktop-scaled .scale-stage)
+                  // memberi width:100% supaya paint pra-hidrasi tidak
+                  // melebar; setelah terukur, lebar inline = lebar viewport.
+                  width:
+                    viewportWidth > 0
+                      ? Math.round(desktopLayoutWidth * desktopScale)
+                      : undefined,
                   height: viewportHeight || undefined,
                 }
               : undefined
@@ -964,9 +2311,9 @@ export default function Page() {
             style={{
               width: desktopMode ? desktopLayoutWidth : MOBILE_WIDTH,
               maxWidth: desktopMode ? "none" : "100%",
-              height: desktopLayoutHeight,
+              height: measured ? desktopLayoutHeight : undefined,
               transform:
-                desktopMode && desktopScale < 1
+                desktopMode && measured && desktopScale < 1
                   ? `scale(${desktopScale})`
                   : undefined,
             }}
@@ -981,7 +2328,10 @@ export default function Page() {
                 // `src`, NOT iframeSrc(tab) recomputed from `path` — the
                 // iframe is only ever (re)navigated by the parent when
                 // the user asks for a navigation (see the Tab type).
-                src={tab.src}
+                // Instant prefetch: a deferred (restored background) tab
+                // renders without src until warmed (idle / hover /
+                // activation) — tabs stay mounted, as before.
+                src={tab.deferred ? undefined : tab.src}
                 title={titleFor(tab)}
                 /* allowFullScreen: needed so generic (non-exam) pages can
                    really go fullscreen (option (c) gate B0/B2). Safe now
@@ -992,13 +2342,91 @@ export default function Page() {
                 allowFullScreen
                 onLoad={(e) => {
                   const frame = e.currentTarget;
+                  // Instant prefetch: a staged tab's document is ready.
+                  if (isStagedKey(tab.src)) {
+                    recordPrefetchEvent("ready", tab.src);
+                  }
                   notifyDesktopMode(frame);
                   // (a) di atas: navigasi penuh tersinkron saat commit.
                   syncTabFromFrame(tab.id, frame);
+                  // INSTANT-PAINT: load pertama untuk kunci ini hanya
+                  // mencatat waktu (skeleton dilepas oleh poll saat
+                  // konten terkonfirmasi). Load BERIKUTNYA dengan kunci
+                  // yang sama = navigasi penuh di dalam iframe (klik
+                  // link MPA, atau navigasi address bar) — dokumen lama
+                  // sudah tidak berlaku, jadi hapus tanda siap supaya
+                  // skeleton tampil sampai dokumen baru terkonfirmasi.
+                  // Reload (reloadKey) sudah membuat kunci baru, jadi
+                  // tidak kena jalur ini.
+                  const key = `${tab.id}:${tab.reloadKey}`;
+                  loadedAtRef.current[key] = Date.now();
+                  if (seenLoadRef.current.has(key)) {
+                    setReadyByTab((prev) => {
+                      if (prev[tab.id] !== key) return prev;
+                      const next = { ...prev };
+                      delete next[tab.id];
+                      return next;
+                    });
+                  } else {
+                    seenLoadRef.current.add(key);
+                  }
                 }}
-                style={{ display: tab.id === activeTab.id ? "block" : "none" }}
+                /* Instant tab switch: tab aktif tampil; tab "hangat"
+                   (terakhir aktif) disembunyikan lewat class .tab-inactive
+                   (visibility:hidden + absolute, lihat globals.css) —
+                   BUKAN display:none, supaya lapis render iframe tetap
+                   hidup dan pindah tab tidak me-raster ulang. Tab
+                   non-aktif lainnya .tab-cold (display:none seperti dulu)
+                   supaya tidak membebani CPU/GPU tab aktif. */
+                className={
+                  tab.id === activeTab.id
+                    ? undefined
+                    : tab.id === warmId
+                      ? "tab-inactive"
+                      : "tab-cold"
+                }
+                aria-hidden={tab.id === activeTab.id ? undefined : true}
               />
             ))}
+            {/* INSTANT-PAINT: bentuk halaman langsung tampil tanpa
+                spinner selagi iframe memuat — kartu login Pijar untuk
+                tab Pijar, kolom artikel generik untuk tab web. Statis
+                (tanpa animasi), pointer-events:none, dilepas begitu
+                konten nyata terkonfirmasi (lihat checkContentReady). */}
+            {!activeReady && (
+              <div
+                className="instant-skeleton"
+                aria-hidden="true"
+                data-testid="instant-skeleton"
+              >
+                {activeTab.kind === "web" ? (
+                  <div className="sk-web">
+                    <div className="sk-web-title" />
+                    <div className="sk-line" />
+                    <div className="sk-line" />
+                    <div className="sk-line short" />
+                    <div className="sk-line" />
+                    <div className="sk-line short" />
+                  </div>
+                ) : (
+                  <div className="sk-login">
+                    <div className="sk-card">
+                      <div className="sk-title" />
+                      <div className="sk-field" />
+                      <div className="sk-field" />
+                      <div className="sk-row">
+                        <div className="sk-mini" />
+                        <div className="sk-mini" />
+                      </div>
+                      <div className="sk-btn" />
+                      <div className="sk-div" />
+                      <div className="sk-btn sk-btn-sso" />
+                      <div className="sk-btn sk-btn-sso" />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -1006,20 +2434,26 @@ export default function Page() {
       {switcherOpen && (
         <div className="overlay" onClick={() => setSwitcherOpen(false)}>
           <div className="panel" onClick={(e) => e.stopPropagation()}>
-            <h2>{tabs.length} Tab</h2>
-            {tabs.map((tab) => (
+            <h2>{visibleTabs.length} Tab</h2>
+            {visibleTabs.map((tab) => (
               <div
                 key={tab.id}
                 className={`panel-row${tab.id === activeTab.id ? " active" : ""}`}
                 role="button"
                 tabIndex={0}
+                // Instant prefetch: hovering / focusing a row warms that
+                // tab immediately (deferred restored tabs).
+                onMouseEnter={() => warmTab(tab.id)}
+                onFocus={() => warmTab(tab.id)}
                 onClick={() => {
-                  setActiveId(tab.id);
+                  setWarmId(activeId);
+                  activateTab(tab.id);
                   setSwitcherOpen(false);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
-                    setActiveId(tab.id);
+                    setWarmId(activeId);
+                    activateTab(tab.id);
                     setSwitcherOpen(false);
                   }
                 }}
@@ -1074,17 +2508,60 @@ export default function Page() {
                 // P1-7: menu tetap menutup (ala Chrome), tapi status toggle
                 // langsung terlihat lewat toast + badge DESKTOP persisten.
                 const next = !desktopMode;
-                setDesktopMode(next);
-                // FIX-HISTORY-BACK: with `src` decoupled from `path`,
+                // FIX-HISTORY-BACK + B2.1: with `src` decoupled from `path`,
                 // the toggle must rewrite every tab's `src` itself
                 // (same page, new ?__pijar_desktop) — the param change
                 // is what makes the iframe reload with the new mode.
-                // The URL is rebuilt from the tab's synced path, so a
-                // tab that navigated in-iframe reloads its CURRENT page.
+                // B2.1: URL TIDAK PERNAH dibangun dari tab.path yang bisa
+                // basi. Untuk tiap tab, baca lokasi LIVE dari contentWindow
+                // (seperti reloadActive): bila ada, reload halaman live
+                // itu dengan mode baru dan segarkan path tab; bila iframe
+                // belum termuat (about:blank), path tab adalah target yang
+                // diminta — aman dipakai; bila lokasi tidak bisa dibaca
+                // (cross-origin), JANGAN sentuh src tab itu sama sekali.
                 setTabs((prev) =>
-                  prev.map((t) => ({ ...t, src: iframeSrc(t, next) })),
+                  prev.map((t) => {
+                    let live: Target | null = null;
+                    let unreadable = false;
+                    try {
+                      const frame = iframeRefs.current[t.id];
+                      const loc = frame?.contentWindow?.location ?? null;
+                      if (loc && loc.href !== "about:blank") {
+                        // t.path adalah konteks untuk pemetaan exam-strip:
+                        // lokasi live /cbt/... dipetakan kembali ke relay
+                        // /pijar-api/exam/cbt/... — toggle me-reload relay,
+                        // bukan path hasil-strip.
+                        live = parseRelayLocation(loc.pathname, loc.search, loc.hash, t.path);
+                      }
+                    } catch {
+                      unreadable = true;
+                    }
+                    if (unreadable) return t;
+                    const target: Target = live ?? {
+                      kind: t.kind,
+                      host: t.host,
+                      path: t.path,
+                    };
+                    return {
+                      ...t,
+                      kind: target.kind,
+                      host: target.host,
+                      path: target.path,
+                      src: iframeSrc(target, next),
+                    };
+                  }),
                 );
                 showToast(next ? "Mode desktop aktif" : "Mode desktop nonaktif");
+                // TOGGLE-FIX (2 Des 2026): sinkronkan state dengan toggle.
+                // Tanpa ini, `desktopMode` tetap bernilai lama: badge
+                // DESKTOP / aria-pressed tidak berubah, dan cap tab baru
+                // (desktopStampRef, disinkron dari `desktopMode` di
+                // openNewTab/navigateActive/dll.) tetap memakai mode lama.
+                // Tidak ada efek yang menulis ulang `src` saat `desktopMode`
+                // berubah (hanya mirror desktopModeRef + persist + re-register
+                // listener), jadi ini tidak memicu reload ganda — reload
+                // tab di atas (batch-1) tetap satu-satunya reload.
+                setDesktopMode(next);
                 setMenuOpen(false);
               }}
             >

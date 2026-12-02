@@ -89,16 +89,26 @@ async function goAddress(page, text) {
     page.on("console", (m) => { if (m.type() === "error") consoleErrors.push("[1280] " + m.text().slice(0, 300)); });
     page.on("pageerror", (e) => pageErrors.push("[1280] " + String(e).slice(0, 300)));
     await page.goto(BASE + "/", { waitUntil: "domcontentloaded", timeout: 60000 });
-    // Tabs stay mounted: inactive iframes are display:none. Always target the
-    // VISIBLE iframe (the active tab), never the first one in DOM order.
+    // Tabs stay mounted: cold iframes are display:none, but the most
+    // recently active ("warm") tab is only visibility:hidden (class
+    // .tab-inactive, display:block) so its render layer stays alive for
+    // instant tab switches. Always target the iframe that is BOTH displayed
+    // AND visible (the active tab), never the first one in DOM order.
     const frame = page.frameLocator("iframe:visible");
-    // Same for in-page evaluates: find the iframe whose display is not none.
+    // Same for in-page evaluates: find the iframe whose display is not none
+    // AND whose visibility is not hidden (excludes the warm tab).
     const visibleSrc = () => page.evaluate(() => {
-      const f = Array.from(document.querySelectorAll("iframe")).find((el) => getComputedStyle(el).display !== "none");
+      const f = Array.from(document.querySelectorAll("iframe")).find((el) => {
+        const cs = getComputedStyle(el);
+        return cs.display !== "none" && cs.visibility !== "hidden";
+      });
       return f ? f.src : "";
     });
     const visibleUA = () => page.evaluate(() => {
-      const f = Array.from(document.querySelectorAll("iframe")).find((el) => getComputedStyle(el).display !== "none");
+      const f = Array.from(document.querySelectorAll("iframe")).find((el) => {
+        const cs = getComputedStyle(el);
+        return cs.display !== "none" && cs.visibility !== "hidden";
+      });
       return f && f.contentWindow ? f.contentWindow.navigator.userAgent : "";
     });
 
@@ -159,7 +169,10 @@ async function goAddress(page, text) {
       await frame.locator("body").waitFor({ timeout: 60000 });
       await sleep(3000);
       const g = await page.evaluate(() => {
-        const f = Array.from(document.querySelectorAll("iframe")).find((el) => getComputedStyle(el).display !== "none");
+        const f = Array.from(document.querySelectorAll("iframe")).find((el) => {
+          const cs = getComputedStyle(el);
+          return cs.display !== "none" && cs.visibility !== "hidden";
+        });
         const txt = (f && f.contentDocument && f.contentDocument.body ? f.contentDocument.body.innerText : "") || "";
         return { src: f ? f.src : "", len: txt.length, hasGoogle: /google/i.test(txt) || /kucing/i.test(txt) };
       });
@@ -213,7 +226,10 @@ async function goAddress(page, text) {
     await page.getByTestId("chrome-hide-toggle").click();
     await sleep(700);
     const hid = await page.evaluate(() => {
-      const fr = Array.from(document.querySelectorAll("iframe")).find((el) => getComputedStyle(el).display !== "none");
+      const fr = Array.from(document.querySelectorAll("iframe")).find((el) => {
+        const cs = getComputedStyle(el);
+        return cs.display !== "none" && cs.visibility !== "hidden";
+      });
       const r = fr.getBoundingClientRect();
       return { fw: Math.round(r.width), fh: Math.round(r.height), vw: window.innerWidth, vh: window.innerHeight };
     });

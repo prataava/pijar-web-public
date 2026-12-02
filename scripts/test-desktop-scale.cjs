@@ -124,7 +124,10 @@ async function main() {
       const stage = document.querySelector(".scale-stage");
       const frameEl = document.querySelector(".content-frame");
       const iframe = Array.from(document.querySelectorAll(".content-frame iframe")).find(
-        (f) => f.style.display !== "none",
+        (f) => {
+          const cs = getComputedStyle(f);
+          return cs.display !== "none" && cs.visibility !== "hidden";
+        },
       );
       const scroll = document.querySelector(".content-scroll");
       const cs = getComputedStyle(frameEl);
@@ -418,7 +421,7 @@ async function main() {
   await page.setViewportSize({ width: 1920, height: 1080 });
   await page.waitForTimeout(1500);
   m = await iframeMetrics();
-  check("1920px: tanpa transform (scale 1)", m.frameTransform === "none", `transform=${m.frameTransform}`);
+  check("1920px: tanpa transform (scale 1)", m.frameTransform === "none" || m.frameTransform === "matrix(1, 0, 0, 1, 0, 0)", `transform=${m.frameTransform}`);
   check("1920px: stage 1280px (tidak di-upscale)", m.stageRect && Math.abs(m.stageRect.w - 1280) <= 1, `stageW=${m.stageRect && m.stageRect.w}`);
   check("1920px: 0 horizontal overflow", m.docScrollWidth <= 1920, `doc=${m.docScrollWidth}`);
 

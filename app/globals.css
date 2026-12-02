@@ -74,6 +74,13 @@ body {
 .desktop-scaled .content-scroll {
   overflow: hidden;
 }
+/* Sebelum pengukuran viewport pertama (pra-hidrasi), stage memakai lebar
+   area konten — bukan 1280px dari inline style — supaya tidak ada paint
+   1280px yang terpotong di HP 360px. Setelah terukur, lebar inline
+   (= lebar viewport) menimpa aturan ini. */
+.desktop-scaled .scale-stage {
+  width: 100%;
+}
 .chrome-hidden .content-frame:not(.content-frame-scaled) {
   /* !important beats the inline width (1280 / 390) set by React. */
   width: 100% !important;
@@ -155,6 +162,48 @@ body {
 .icon-btn svg {
   width: 20px;
   height: 20px;
+}
+
+/* ---------- Brand: logo + nama resmi Pijar Sekolah di toolbar ----------
+   REBRAND-V2: mark resmi Pijar + "Pijar Sekolah" di samping logo.
+   "Sekolah" oranye #F69421 meniru wordmark resmi Pijar (lockup
+   pijar_sekolah.svg live: "pijar" biru/putih + "sekolah" oranye). */
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+  min-width: 0;
+  height: 36px;
+  padding: 0 8px 0 4px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #e8eaed;
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease;
+}
+.brand:hover {
+  background: #ffffff1a;
+}
+.brand:active {
+  background: #ffffff2e;
+}
+.brand-logo {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+}
+.brand-name {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.brand-sekolah {
+  color: #f69421;
 }
 
 .tab-count {
@@ -253,11 +302,28 @@ body {
      dari viewport 360px — stage harus terjepit selebar area konten. */
   max-width: 100%;
   overflow: hidden;
+  /* INSTANT-PAINT: sebelum React mengukur (SSR / pra-hidrasi), ukuran
+     datang dari variabel --ip-* yang ditulis skrip pra-paint di <head>
+     layout — paint pertama sudah berukuran + ter-scale dengan benar.
+     Begitu React terukur, inline style mengambil alih (lebih spesifik). */
+  width: var(--ip-stage-w, auto);
+  height: var(--ip-stage-h, 100%);
 }
-.content-frame-scaled {
+/* Selektor ganda (.content-frame.content-frame-scaled) sengaja: spesifisitas
+   (0,2,0) mengalahkan .content-frame (0,1,0) yang datang sesudahnya di
+   file dan membawa height:100% — tanpa ini fallback height var(--ip-*)
+   kalah dan tinggi layout pra-hidrasi tetap 751px, bukan 2670px. */
+.content-frame.content-frame-scaled {
   transform-origin: top left;
   /* Lebar sudah tetap 1280px via inline style; jangan transisikan width. */
   transition: none;
+  /* INSTANT-PAINT: fallback pra-hidrasi, lihat .scale-stage di atas. */
+  width: var(--ip-frame-w, 1280px);
+  height: var(--ip-frame-h, 100%);
+  transform: scale(var(--ip-scale, 1));
+  /* Pertahankan layer terkomposisi saat toggle (scale 1 <-> 0.28125) supaya
+     browser tidak membangun ulang raster layer 1280px dari nol tiap kali. */
+  will-change: transform;
 }
 
 .content-frame {
@@ -268,6 +334,8 @@ body {
   min-height: 0;
   background: #fff;
   box-shadow: 0 0 0 1px #00000088;
+  /* position:relative: jangkar overlay skeleton (position:absolute inset:0)
+     + jangkar tab "hangat" .tab-inactive (position:absolute inset:0). */
   /* P2-15: no width transition. The frame width only changes on the
      discrete desktop-mode toggle (390 <-> 1280); animating it reflows the
      whole document inside the iframe for 0.28 s on every toggle (jank +
@@ -282,6 +350,144 @@ body {
   border: none;
   background: #fff;
   display: block;
+}
+
+/* ---------- Instant skeleton: konten langsung tampil, tanpa spinner ----------
+   Saat tab baru dibuka / iframe (re)load, yang tampil bukan halaman putih
+   kosong melainkan bentuk halaman yang akan datang — kartu login Pijar
+   (gradasi biru + kartu putih "Masuk") untuk tab Pijar, kolom artikel
+   generik untuk tab web. STATIS, tanpa animasi/shimmer/spinner: ini
+   bentuk konten, bukan indikator loading. Overlay menutupi iframe
+   (pointer-events:none, jadi klik menembus ke konten asli begitu ada) dan
+   dilepas parent begitu isi iframe terkonfirmasi tampil (input/tombol/
+   teks di dalam dokumen) atau 5 dtk setelah load bila halaman memang
+   nyaris tanpa konten. Skeleton TIDAK menyembunyikan loading yang
+   diperlukan: ia hilang hanya saat konten nyata sudah ada — sebelum itu
+   ia hanya memberi bentuk pada penantian upstream yang memang lambat. */
+.instant-skeleton {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  overflow: hidden;
+  background: #fff;
+}
+.sk-login {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: linear-gradient(180deg, #57a8e6 0%, #2b7cc2 55%, #1a5ea6 100%);
+}
+.sk-card {
+  width: min(360px, 100%);
+  background: #fff;
+  border-radius: 8px;
+  box-shadow: 0 8px 28px #00000033;
+  padding: 28px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.sk-title {
+  width: 64px;
+  height: 18px;
+  border-radius: 4px;
+  background: #475569;
+  align-self: center;
+}
+.sk-field {
+  height: 44px;
+  border-radius: 6px;
+  background: #eef1f4;
+  border: 1px solid #e2e8f0;
+}
+.sk-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.sk-mini {
+  width: 84px;
+  height: 12px;
+  border-radius: 3px;
+  background: #e2e8f0;
+}
+.sk-btn {
+  height: 40px;
+  border-radius: 6px;
+  background: #d7dee6;
+}
+.sk-div {
+  height: 12px;
+  width: 48px;
+  border-radius: 3px;
+  background: #e2e8f0;
+  align-self: center;
+}
+.sk-btn-sso {
+  height: 36px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+}
+.sk-web {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 48px 24px;
+  gap: 14px;
+  background: #fff;
+}
+.sk-web-title {
+  width: min(560px, 100%);
+  height: 26px;
+  border-radius: 4px;
+  background: #cbd5e1;
+}
+.sk-line {
+  width: min(560px, 100%);
+  height: 13px;
+  border-radius: 3px;
+  background: #e2e8f0;
+}
+.sk-line.short {
+  width: min(380px, 72%);
+}
+
+/* ---------- Instant tab switch (pindah tab tanpa loading) ----------
+   Tab "hangat" (satu-satunya tab non-aktif yang terakhir aktif) tetap
+   mounted DAN lapis render-nya tetap hidup: visibility:hidden +
+   position:absolute (keluar dari flex flow) sebagai pengganti
+   display:none. display:none membuang raster tile iframe, jadi setiap
+   pindah tab browser harus me-raster ulang seluruh dokumen di dalam
+   iframe (diukur di salinan dev: waktu presentasi median ~260ms di
+   viewport HP 360px sebelum perbaikan vs ~110ms sesudahnya; viewport
+   1280 dalam noise pengukuran). Dengan visibility:hidden,
+   dokumen di dalam iframe tetap "visible" bagi compositor (lapis sudah
+   ter-raster), sehingga kembali tampil = satu frame compositor, tanpa
+   re-raster, tanpa reload, tanpa refetch; sesi tiap tab tetap terjaga dan
+   ukuran iframe tidak berubah (inset:0 memenuhi .content-frame yang sama),
+   jadi tidak ada resize yang bisa memicu poll ukuran di halaman ujian.
+   Hanya 1 tab yang hangat (.tab-inactive); tab non-aktif lainnya
+   .tab-cold (display:none) — kalau semua tab hangat, tab-tab berat yang
+   tetap me-render penuh akan berebut CPU/GPU dengan tab aktif.
+   Harga tab hangat: ia tetap memegang tile raster-nya (memori GPU lebih
+   besar untuk banyak tab) dan JS-nya tetap jalan penuh — sama seperti saat
+   tab itu aktif, dan sama seperti yang sudah dipalsukan shim anti-deteksi
+   (halaman ujian tetap melihat dirinya visible). */
+.content-frame iframe.tab-inactive {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Tab "dingin": tab non-aktif selain tab hangat — display:none seperti
+   dulu, supaya hanya 1 tab non-aktif yang menahan lapis render. */
+.content-frame iframe.tab-cold {
+  display: none;
 }
 
 /* ---------- Pop-up panels (tab switcher, menu) ---------- */
@@ -483,6 +689,13 @@ body {
   .icon-btn svg {
     width: 18px;
     height: 18px;
+  }
+  .brand {
+    padding: 0 2px;
+  }
+  .brand-name {
+    /* Nama disembunyikan di HP supaya toolbar tetap muat — logo saja. */
+    display: none;
   }
   .addr-pill {
     height: 36px;

@@ -87,13 +87,20 @@ function rawGet(path, hops = 0) {
 }
 
 async function waitIframeUrl(page, substr, timeoutMs = 20000) {
+  // substr may be a single substring or a list (match ANY). A list is
+  // needed for exam navigations: the shim strips the relay prefix at
+  // boot, so during the CBT phase the live URL is the STRIPPED
+  // /cbt/<uuid>, not /pijar-api/exam/cbt/<uuid> — and for an anon/dummy
+  // session the SPA then redirects to /beranda (diagnosis §2.3/§3), so
+  // callers poll ["/cbt/<uuid>", "/beranda"] and settle on /beranda.
+  const subs = Array.isArray(substr) ? substr : [substr];
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const href = await page.evaluate(() => {
       const f = document.querySelector("iframe");
       try { return f ? f.contentWindow.location.href : ""; } catch { return "cross-origin"; }
     }).catch(() => "");
-    if (href.includes(substr)) return href;
+    if (subs.some((s) => href.includes(s))) return href;
     if (href === "cross-origin") return href;
     await sleep(400);
   }
@@ -101,6 +108,42 @@ async function waitIframeUrl(page, substr, timeoutMs = 20000) {
     const f = document.querySelector("iframe");
     try { return f ? f.contentWindow.location.href : ""; } catch { return "cross-origin"; }
   }).catch(() => "");
+}
+
+/** Like waitIframeUrl, but reads the ACTIVE tab's iframe (the one the
+ *  user sees). The first iframe in DOM order is the OLDEST tab: after
+ *  window.open() opens an in-web tab, the first iframe is the background
+ *  sender tab, so address-bar / reload assertions must use this one.
+ *  The active iframe carries no tab-inactive/tab-cold class. */
+async function waitActiveIframeUrl(page, substr, timeoutMs = 20000) {
+  const subs = Array.isArray(substr) ? substr : [substr];
+  const read = () => page.evaluate(() => {
+    const f = document.querySelector("iframe:not(.tab-inactive):not(.tab-cold)") || document.querySelector("iframe");
+    try { return f ? f.contentWindow.location.href : ""; } catch { return "cross-origin"; }
+  }).catch(() => "");
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const href = await read();
+    if (subs.some((s) => href.includes(s))) return href;
+    if (href === "cross-origin") return href;
+    await sleep(400);
+  }
+  return await read();
+}
+
+/** Wait until the (live) document-request log contains a request whose
+ *  URL includes substr, searching only entries from fromIndex onward.
+ *  This is the "routing works" half of the exam-navigation checks: it
+ *  proves the navigation REACHED the relay (200), independent of what
+ *  the exam SPA then does with the URL. Returns the matching URL or "". */
+async function waitDocReq(reqs, substr, timeoutMs = 15000, fromIndex = 0) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const hit = reqs.slice(fromIndex).find((u) => u.includes(substr));
+    if (hit) return hit;
+    await sleep(200);
+  }
+  return "";
 }
 
 /** Synthetic-dispatch probe battery. MUST run in the target page's own realm
@@ -344,7 +387,7 @@ function probeSummary(probe) {
     });
     check("exam shell boots after routed click (#app fills)", appAfterClick > 0, `#app children=${appAfterClick}`);
 
-    // (iii) window.open to exam with a real user gesture -> popup loads via relay.
+    // (iii) window.open to exam with a real user gesture -> in-web tab.
     const examFrame = page.frames().find((f) => f.url().includes("/pijar-api/exam/"));
     check("iframe is on the exam relay after click", !!examFrame, page.frames().map((f) => f.url()).join(" | "));
     if (examFrame) {
@@ -358,22 +401,41 @@ function probeSummary(probe) {
         b.addEventListener("click", () => { window.open("https://exam.pijarsekolah.id/cbt/def456?token=tok2", "_blank"); });
         document.body.appendChild(b);
       });
-      const popupPromise = ctx.waitForEvent("page", { timeout: 15000 }).catch(() => null);
+      // BY DESIGN (shim §6b, lib/bridge-shim.ts; parent app/page.tsx
+      // pijar-open-tab contract): window.open() NEVER opens a real browser
+      // popup — it posts {type:"pijar-open-tab", path} and the parent opens
+      // a tab INSIDE the web and acks {type:"pijar-open-tab-ack"}. So
+      // ctx.waitForEvent("page") can never fire; assert the contract
+      // instead: a second iframe appears, EXACTLY ONE relay document
+      // request for def456 is issued (a second one would mean the ~300ms
+      // same-frame fallback fired in the sender), no extra browser page
+      // opens, and the sender iframe does not move to def456.
+      const framesBeforePopup = new Set(page.frames());
+      const pagesBeforePopup = ctx.pages().length;
+      const senderUrlBefore = examFrame.url();
       await frame.locator("#wopen").click();
-      const popup = await popupPromise;
-      if (popup) {
-        await popup.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => {});
-        check("window.open(exam) popup loads via relay", popup.url().includes("/pijar-api/exam/cbt/def456"), `popup url=${popup.url()}`);
-        await popup.close().catch(() => {});
-      } else {
-        check("window.open(exam) popup loads via relay", false, "no popup opened (browser blocked it despite gesture)");
+      const def456Doc = await waitDocReq(docReqs, "/pijar-api/exam/cbt/def456");
+      let newFrame = null;
+      for (let i = 0; i < 50 && !newFrame; i++) {
+        newFrame = page.frames().find((f) => !framesBeforePopup.has(f)) || null;
+        if (!newFrame) await sleep(200);
       }
-      // window.open _self mapping (deterministic even if popups are blocked).
+      await sleep(2000); // let the ~300ms ack/fallback window pass, then read the sender
+      const def456Docs = docReqs.filter((u) => u.includes("/pijar-api/exam/cbt/def456"));
+      const senderUrlAfter = examFrame.url();
+      check("window.open(exam) opens an in-web tab via pijar-open-tab (no real popup)", !!newFrame && def456Docs.length === 1 && ctx.pages().length === pagesBeforePopup && !senderUrlAfter.includes("/cbt/def456"), `frames ${framesBeforePopup.size}->${page.frames().length} newFrame=${newFrame ? newFrame.url() : "none"} def456Docs=${def456Docs.length} (first: ${def456Doc || "none"}) pages=${ctx.pages().length} sender ${senderUrlBefore} -> ${senderUrlAfter}`);
+      // window.open _self mapping. "Routing works" is proven by the relay
+      // document request (docReqs); "SPA stays on /cbt/..." is NOT the
+      // correct expectation for an anon/dummy session — the exam SPA
+      // itself redirects it (401 /student/status -> interceptor -> "/"
+      // -> /beranda, diagnosis §3). So the expected live URL is /beranda.
       await examFrame.evaluate(() => {
         window.open("https://exam.pijarsekolah.id/cbt/ghi789?token=tok3", "_self");
       });
-      const afterOpenSelf = await waitIframeUrl(page, "/pijar-api/exam/cbt/ghi789");
-      check("window.open(exam, _self) navigates iframe to relay", afterOpenSelf.includes("/pijar-api/exam/cbt/ghi789"), `url=${afterOpenSelf}`);
+      const routedSelf = await waitDocReq(docReqs, "/pijar-api/exam/cbt/ghi789");
+      const phaseSelf = await waitIframeUrl(page, ["/cbt/ghi789", "/beranda"]);
+      const afterOpenSelf = phaseSelf.includes("/beranda") ? phaseSelf : await waitIframeUrl(page, "/beranda");
+      check("window.open(exam, _self) routes via relay, then upstream 401 redirects anon session to /beranda", !!routedSelf && afterOpenSelf.includes("/beranda"), `routed=${routedSelf || "none"} cbt-phase url=${phaseSelf} final url=${afterOpenSelf}`);
 
       // location.assign / location.href setter -> relay (via Navigation API).
       const examFrame2 = page.frames().find((f) => f.url().includes("/pijar-api/exam/"));
@@ -383,8 +445,10 @@ function probeSummary(probe) {
           window.location.assign("https://exam.pijarsekolah.id/cbt/jkl012?token=tok4");
         });
       }
-      const afterAssign = await waitIframeUrl(page, "/pijar-api/exam/cbt/jkl012");
-      check("location.assign(exam) navigates iframe to relay", afterAssign.includes("/pijar-api/exam/cbt/jkl012"), `url=${afterAssign}`);
+      const routedAssign = await waitDocReq(docReqs, "/pijar-api/exam/cbt/jkl012");
+      const phaseAssign = await waitIframeUrl(page, ["/cbt/jkl012", "/beranda"]);
+      const afterAssign = phaseAssign.includes("/beranda") ? phaseAssign : await waitIframeUrl(page, "/beranda");
+      check("location.assign(exam) routes via relay, then upstream 401 redirects anon session to /beranda", !!routedAssign && afterAssign.includes("/beranda"), `routed=${routedAssign || "none"} cbt-phase url=${phaseAssign} final url=${afterAssign}`);
       const examFrame3 = page.frames().find((f) => f.url().includes("/pijar-api/exam/"));
       check("iframe frame still reachable for location.href test", !!examFrame3, page.frames().map((f) => f.url()).join(" | "));
       if (examFrame3) {
@@ -392,23 +456,44 @@ function probeSummary(probe) {
           window.location.href = "https://exam.pijarsekolah.id/cbt/mno345?token=tok5";
         });
       }
-      const afterHref = await waitIframeUrl(page, "/pijar-api/exam/cbt/mno345");
-      check("location.href = exam navigates iframe to relay", afterHref.includes("/pijar-api/exam/cbt/mno345"), `url=${afterHref}`);
+      const routedHref = await waitDocReq(docReqs, "/pijar-api/exam/cbt/mno345");
+      const phaseHref = await waitIframeUrl(page, ["/cbt/mno345", "/beranda"]);
+      const afterHref = phaseHref.includes("/beranda") ? phaseHref : await waitIframeUrl(page, "/beranda");
+      check("location.href = exam routes via relay, then upstream 401 redirects anon session to /beranda", !!routedHref && afterHref.includes("/beranda"), `routed=${routedHref || "none"} cbt-phase url=${phaseHref} final url=${afterHref}`);
     }
 
     // Address bar: typing an exam host opens a relay tab (and the pill shows the real host).
+    // The address bar navigates the ACTIVE tab (the in-web tab opened by
+    // the popup step), so read the active iframe — the first iframe in
+    // DOM order is the background sender tab, still on /beranda. Routing
+    // is proven by the relay document request; the live URL for this
+    // anon/dummy session is /beranda after the SPA's own 401 redirect.
     const addr = page.locator(".addr-input");
     await addr.click();
     await addr.fill("exam.pijarsekolah.id/cbt/addr1?token=tok6");
     await page.keyboard.press("Enter");
-    const afterAddr = await waitIframeUrl(page, "/pijar-api/exam/cbt/addr1");
-    check("address bar exam host opens relay tab", afterAddr.includes("/pijar-api/exam/cbt/addr1"), `url=${afterAddr}`);
-    const pill = await addr.inputValue();
-    check("address pill shows real exam host for relay tab", pill.startsWith("exam.pijarsekolah.id/cbt/addr1"), `pill=${pill}`);
-    // Tab reload keeps the relay (iframeSrc must not prepend /pijar/portal).
+    const routedAddr = await waitDocReq(docReqs, "/pijar-api/exam/cbt/addr1");
+    const phaseAddr = await waitActiveIframeUrl(page, ["/cbt/addr1", "/beranda"]);
+    const afterAddr = phaseAddr.includes("/beranda") ? phaseAddr : await waitActiveIframeUrl(page, "/beranda");
+    check("address bar exam host routes via relay, then upstream 401 redirects anon session to /beranda", !!routedAddr && afterAddr.includes("/beranda"), `routed=${routedAddr || "none"} active-tab url=${afterAddr}`);
+    // Pill follows the LIVE location of the active iframe: after the
+    // upstream redirect the live path is /beranda, so the pill must show
+    // exam.pijarsekolah.id/beranda — not the pre-redirect /cbt/addr1.
+    let pill = await addr.inputValue();
+    for (let i = 0; i < 25 && !(pill.startsWith("exam.pijarsekolah.id/") && pill.includes("/beranda")); i++) {
+      await sleep(300);
+      pill = await addr.inputValue();
+    }
+    check("address pill shows real exam host + live path (/beranda after upstream redirect)", pill.startsWith("exam.pijarsekolah.id/") && pill.includes("/beranda") && !pill.includes("/cbt/addr1"), `pill=${pill}`);
+    // Tab reload re-loads the tab's STORED path: for this anon session
+    // the stored path is /beranda (the upstream redirect destination),
+    // so a correct reload issues a FRESH /beranda document request and
+    // the live URL stays /beranda — it must NOT return to /cbt/addr1.
+    const docReqsBeforeReload = docReqs.length;
     await page.getByRole("button", { name: "Muat ulang" }).click();
-    const afterReload = await waitIframeUrl(page, "/pijar-api/exam/cbt/addr1");
-    check("reload on exam tab keeps relay path", afterReload.includes("/pijar-api/exam/cbt/addr1"), `url=${afterReload}`);
+    const reloadedBeranda = await waitDocReq(docReqs, "/pijar-api/exam/beranda", 15000, docReqsBeforeReload);
+    const afterReload = await waitActiveIframeUrl(page, "/beranda");
+    check("reload on exam tab reloads stored /beranda path (anon session)", !!reloadedBeranda && afterReload.includes("/beranda") && !afterReload.includes("/cbt/addr1"), `reload doc=${reloadedBeranda || "none"} url=${afterReload}`);
     await ctx.close();
   } finally {
     await browser.close();

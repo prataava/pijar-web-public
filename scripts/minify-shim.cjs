@@ -59,6 +59,8 @@ const MARKERS = [
   "pijar-nav",
   "pijar-desktop-mode",
   "__pijar_desktop",
+  "__pijar_exam",
+  "/pijar-api/exam",
   "siswa.pijarsekolah.id",
   "user-select",
   "visibilitychange",

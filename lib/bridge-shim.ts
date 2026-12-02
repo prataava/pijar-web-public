@@ -9,6 +9,15 @@
  *    history.replaceState() rewrites the URL to the virtual Pijar path.
  *    A reload of that virtual path still works because middleware rewrites it
  *    back to /pijar/portal/<path> server-side.
+ *    FIX-404-SPA-UJIAN: exam pages (/pijar-api/exam/...) get the same
+ *    treatment in the other direction — the exam SPA routes WITHOUT a
+ *    basename (/cbt/:examId, /login, /logout), so the relay prefix is
+ *    stripped at the very top of this script (before anything reads
+ *    location) and the router sees /cbt/<uuid>. The original pathname is
+ *    saved first; relayBase()/isExamPage()/prefixRootRelative() keep
+ *    using it. A reload of the stripped path is safe because middleware
+ *    redirects /cbt/* (and /login|/logout with the __pijar_exam cookie)
+ *    back to the exam relay.
  * 2. Rewrites fetch() and XMLHttpRequest so any *.pijarsekolah.id URL is
  *    relayed same-origin through /pijar/* or /pijar-api/* (the Pijar APIs only
  *    allow CORS from siswa.pijarsekolah.id, so the browser must never call them
@@ -31,12 +40,16 @@
  *    by the browser for domain mismatch.
  * 5. Intercepts pushState/replaceState/popstate and postMessages the virtual
  *    path to the parent window so the address pill stays in sync.
- * 6. Intercepts clicks on absolute Pijar links so navigation stays inside
- *    the iframe (via the virtual path) instead of leaving the app. In generic
- *    mode every absolute http(s) link is intercepted the same way
- *    (via /web/<host>). Bubble phase, and only when the click was NOT already
- *    handled by a client-side router (defaultPrevented) — so router links
- *    navigate without a full reload. Plain left-clicks only.
+ * 6. Intercepts clicks on links so navigation stays inside the web
+ *    instead of leaving the app: absolute Pijar links via their relay,
+ *    same-origin root-relative URLs via this page's relay base, and
+ *    non-Pijar http(s) links via /web/<host>. Left click, middle click
+ *    (auxclick), Ctrl/Cmd/Shift-click, any target — a new-tab click
+ *    opens a tab INSIDE the web (pijar-open-tab postMessage to the
+ *    parent, same-frame fallback after ~300ms without an ack), never a
+ *    real browser tab. Bubble phase, and only when the click was NOT
+ *    already handled by a client-side router (defaultPrevented) — so
+ *    router links navigate without a full reload.
  * 7. Stay-put: always reports document.visibilityState "visible" /
  *    document.hidden false / hasFocus() true, and drops visibilitychange
  *    listeners (any target) plus window-level focus/blur listeners, so
@@ -161,12 +174,25 @@
  *    the visible URL immediately so the SPA never sees it.
  * 9. Exam routing: clicks on ANY *.pijarsekolah.id link (not just the
  *    portal host — the exam host exam.pijarsekolah.id included) are
- *    rewritten to their /pijar-api/* relay; window.open() is wrapped the
- *    same way, and location.assign/replace/href= are caught by a
- *    Navigation API "navigate" listener (Location itself cannot be
- *    wrapped in Chrome — non-configurable own properties shadow the
- *    prototype), so code-driven navigations (maintenance redirect,
- *    AutoLoginSchedule) also stay inside the proxy and keep the shim.
+ *    rewritten to their /pijar-api/* relay; window.open() NEVER opens a
+ *    real browser tab — it asks the parent for a tab inside the web
+ *    (pijar-open-tab) with a same-frame fallback; location.assign/
+ *    replace/href= are caught by a Navigation API "navigate" listener
+ *    (Location itself cannot be wrapped in Chrome — non-configurable
+ *    own properties shadow the prototype), so code-driven navigations
+ *    (maintenance redirect, AutoLoginSchedule) also stay inside the
+ *    proxy and keep the shim. In browsers WITHOUT the Navigation API
+ *    (Safari/Firefox/all iOS browsers) that listener does not exist and
+ *    location.* cannot be intercepted at all (probe-verified: the href
+ *    getter never reflects a pending navigation, so no poll can see it)
+ *    — the fallback there is a MutationObserver rewriting link hrefs to
+ *    the relay as they appear in the DOM, plus the meta-refresh rewrite;
+ *    code-driven location.* to a raw origin stays open in those browsers
+ *    (G-01). Absolute non-Pijar destinations are
+ *    routed through /web/<host> instead of escaping raw, and form
+ *    navigations (e.formData) are never re-issued as GETs — the submit
+ *    listener rewrites form.action to the relay first, so the POST body
+ *    survives.
  *    History traversals (back/forward, navigationType "traverse") are
  *    NEVER intercepted by that listener: their destination is already
  *    a visited relay/virtual URL, and re-prefixing it builds a hybrid
@@ -183,6 +209,92 @@
  */
 export const BRIDGE_SHIM = `(function(){
 "use strict";
+/* FIX-404-SPA-UJIAN (Dec 2026): the exam SPA (exam.pijarsekolah.id)
+   defines its routes WITHOUT a basename — path:"/cbt/:examId", "/login",
+   "/logout". Served under the relay prefix /pijar-api/exam,
+   location.pathname is "/pijar-api/exam/cbt/<uuid>", which matches no
+   route, so the SPA renders its own "<h2>404 | Page not found</h2>"
+   catch-all and never calls any API (shell/bundle/CSS/fonts all HTTP
+   200 — the 404 is client-side, not network). <base
+   href="/pijar-api/exam/"> only fixes asset resolution, never
+   location.pathname. So, BEFORE anything else reads location (and
+   before the deferred SPA bundle runs — this script is the first in
+   <head>), strip the relay prefix so the router sees "/cbt/<uuid>".
+   The ORIGINAL pathname is saved in __origPathname: relayBase() /
+   isExamPage() / prefixRootRelative() must keep using it (they decide
+   the relay base and the exam-page-only holds), because after the strip
+   location.pathname no longer carries the prefix. Fetch/XHR are
+   unaffected: relative URLs resolve against <base href> and
+   root-relative ones are re-prefixed by prefixRootRelative().
+   Strip applies ONLY to the exam relay prefix — portal (/pijar/portal)
+   and generic (/web/) pages keep their existing normalisation.
+   Reload safety: the strip makes the visible URL /cbt/<uuid> (or
+   /login, /logout); middleware redirects those bare paths back to the
+   exam relay (see middleware.ts). /cbt/* is unambiguous (only the exam
+   SPA routes there); /login and /logout are shared with the portal
+   login flow, so middleware only maps them with exam context — the
+   __pijar_exam cookie set here. The cookie is session-scoped in
+   practice (Max-Age 900 s, refreshed every 45 s while an exam page is
+   open, cleared on any non-exam page load), so a later portal
+   bare-/login visit is not misrouted. */
+/* G-08: exam-relay prefix matcher — shared by the strip below and
+   isExamPage(). Matches "/pijar-api/exam" or "/pijar-api/exam:<port>"
+   (1-5 digits, the same validation the /pijar-api/[service] route
+   applies), followed by "/" or end-of-path. Returns the matched prefix,
+   or "". Rejects over-long ports (the route would 400) and look-alikes
+   ("/pijar-api/exam2/...", "/pijar-api/exam:8443x/..."). */
+function __examRelayPrefix(p){
+  try{
+    var m = p.match(/^\\/pijar-api\\/exam(?::\\d{1,5})?(?=\\/|$)/);
+    return m ? m[0] : "";
+  }catch(e){ return ""; }
+}
+var __origPathname = "";
+try{ __origPathname = window.location.pathname; }catch(e){}
+var __examStripped = false;
+try{
+  var __examPrefix = __examRelayPrefix(__origPathname);
+  if(__examPrefix){
+    var __strippedPath = __origPathname.slice(__examPrefix.length) || "/";
+    try{ history.replaceState(history.state, "", __strippedPath + window.location.search + window.location.hash); __examStripped = true; }catch(e){}
+  }
+}catch(e){}
+/* G-08 follow-up: exam-context cookie value for this page — "1" for
+   the default relay, "1:<port>" when the stripped prefix carried a
+   port (/pijar-api/exam:8443 -> "1:8443"). Parsed from __examPrefix
+   (already validated by __examRelayPrefix: 1-5 digits); ":443" is
+   dropped, matching the relay route's portSuffix. "1" when nothing
+   was stripped (the clear-write below does not use this value). */
+var __examCookieVal = "1";
+try{
+  if(__examStripped && __examPrefix){
+    var __examPortMatch = __examPrefix.match(/:(\\d{1,5})$/);
+    if(__examPortMatch && __examPortMatch[1] && __examPortMatch[1] !== "443") __examCookieVal = "1:" + __examPortMatch[1];
+  }
+}catch(e){}
+try{
+  if(__examStripped){
+    /* Exam context for middleware: a reload of the stripped /login or
+       /logout URL must come back to the exam relay, not the portal.
+       Chromium sends no Referer on reload, so the cookie is the only
+       signal. Refreshed by the idle interval below while the exam
+       page stays open.
+       G-08 follow-up: the value carries the relay port — "1:8443"
+       when the stripped prefix was /pijar-api/exam:8443, plain "1"
+       for the default relay (":443" is the https default and is
+       dropped, matching the relay route) — so middleware's reload
+       redirect returns to the SAME relay instead of dropping the
+       port. __examCookieVal is computed once here and reused by the
+       refresh interval below so both writes always agree. */
+    document.cookie = "__pijar_exam=" + __examCookieVal + "; path=/; max-age=900; SameSite=Lax";
+  } else {
+    /* Self-healing: a non-exam page load clears a stale exam cookie,
+       so a portal bare-/login visit after exam use keeps the portal
+       behaviour (middleware only maps /login|/logout to the exam relay
+       while this cookie is present). */
+    document.cookie = "__pijar_exam=1; path=/; max-age=0; SameSite=Lax";
+  }
+}catch(e){}
 var PORTAL_PREFIX = "/pijar/portal";
 var SCHOOL_CANONICAL = "https://siswa.pijarsekolah.id/smaspergcikinijakarta";
 var LOGIN_URL_CANONICAL = SCHOOL_CANONICAL + "/login";
@@ -192,7 +304,7 @@ var LOGIN_URL_CANONICAL = SCHOOL_CANONICAL + "/login";
    and hit the relay route naturally. Pijar-only rewrites (school body,
    activation ?url=) are switched off in this mode. */
 var __genericMode = false;
-try{ __genericMode = window.location.pathname.indexOf("/web/") === 0; }catch(e){}
+try{ __genericMode = __origPathname.indexOf("/web/") === 0; }catch(e){}
 /* Fixed relay routes (original brief) + generic /pijar-api/<service> routes
    for every other API host hardcoded in the bundle (research §3). */
 var RELAYS = {
@@ -227,7 +339,11 @@ function hostPrefix(h){ return h.replace(/\\.pijarsekolah\\.id$/, ""); }
    empty base and are untouched. */
 function relayBase(){
   try{
-    var p = window.location.pathname;
+    /* FIX-404-SPA-UJIAN: use the ORIGINAL pathname, not the stripped
+       one — after the exam strip location.pathname is /cbt/... and no
+       longer carries the relay prefix, but fetch/XHR/pushState still
+       need to resolve back into /pijar-api/exam. */
+    var p = __origPathname || window.location.pathname;
     var m = p.match(/^\\/(web|pijar-api)\\/[^\\/]+/);
     if(m) return m[0];
   }catch(e){}
@@ -247,7 +363,11 @@ var EXAM_HOSTS = ["asesmen-super-ketat.vercel.app"];
 function isExamPage(){
   try{
     var base = relayBase();
-    if(base === "/pijar-api/exam") return true;
+    /* G-08: a ported exam relay (/pijar-api/exam:8443) is still an exam
+       page — the fullscreen hold, popstate block and exam-only holds
+       must apply there too. __examRelayPrefix(base) === base means the
+       base IS exactly the exam prefix (ported or not). */
+    if(base && __examRelayPrefix(base) === base) return true;
     if(base.indexOf("/web/") === 0 && EXAM_HOSTS.indexOf(base.slice(5)) !== -1) return true;
   }catch(e){}
   return false;
@@ -277,11 +397,32 @@ function relayUrl(u){
     if(a.origin === window.location.origin) return null;
     if(__genericMode){
       if(a.protocol !== "http:" && a.protocol !== "https:") return null;
-      var gtail = a.pathname + a.search + a.hash;
-      return "/web/" + a.hostname + (a.port ? ":" + a.port : "") + gtail;
+      /* G-02 (P0): a Pijar host linked from a GENERIC page must still go
+         through the Pijar relay (/pijar-api/... or the virtual portal
+         path) — same-origin, session cookies intact — NOT /web/<host>,
+         whose relay strips Cookie/Authorization (a session-less exam
+         page just bounces to login). Non-Pijar hosts keep the generic
+         relay below. Falls through to the Pijar mapping after this block. */
+      if(!isPijarHost(a.hostname)){
+        var gtail = a.pathname + a.search + a.hash;
+        return "/web/" + a.hostname + (a.port ? ":" + a.port : "") + gtail;
+      }
     }
     if(!isPijarHost(a.hostname)) return null;
     var tail = a.pathname + a.search + a.hash;
+    /* G-08 (shim side): an explicit non-default port rides on the service
+       segment (/pijar-api/exam:8443), mirroring the proxy's
+       pijarRelayService/relayPrefixForHost — for EVERY Pijar host,
+       including siswa (a ported siswa goes to /pijar-api/siswa:8443,
+       not the virtual portal path) and the /pijar/* fixed-route hosts
+       (a ported auth-api goes to /pijar-api/auth-api:8443). a.port is
+       "" for default ports (the URL parser normalizes :443/:80 away),
+       so :443 needs no special case — it maps to the plain relay,
+       exactly like the route (portSuffix is empty for 443). */
+    if(a.port){
+      var __svc = a.hostname === "pijarsekolah.id" ? "pijarsekolah.id" : hostPrefix(a.hostname);
+      return "/pijar-api/" + __svc + ":" + a.port + tail;
+    }
     if(a.hostname === "siswa.pijarsekolah.id") return tail === "" ? "/" : tail;
     if(Object.prototype.hasOwnProperty.call(RELAYS, a.hostname)) return RELAYS[a.hostname] + tail;
     if(a.hostname === "pijarsekolah.id") return "/pijar-api/pijarsekolah.id" + tail;
@@ -388,6 +529,10 @@ if(__desktopMode){
 try{
   window.addEventListener("message", function(e){
     try{
+      /* G-09 (shim side): only accept from our own origin. Every relay
+         page is same-origin, so without this check ANY /web/ site could
+         flip sessionStorage __pijar_desktop for this tab. */
+      if(!e || e.origin !== window.location.origin) return;
       if(!e.data || e.data.type !== "pijar-desktop-mode") return;
       try{ window.sessionStorage.setItem("__pijar_desktop", e.data.desktop ? "1" : "0"); }catch(err){}
     }catch(err){}
@@ -805,6 +950,12 @@ try{
   try{
     setInterval(function(){
       try{
+        /* FIX-404-SPA-UJIAN: keep the exam-context cookie fresh while
+           an exam page stays open, so a reload of the stripped /login
+           or /logout URL still maps back to the exam relay minutes
+           later (middleware reads this cookie; it expires 900 s after
+           the last exam page load). */
+        if(__examStripped){ try{ document.cookie = "__pijar_exam=" + __examCookieVal + "; path=/; max-age=900; SameSite=Lax"; }catch(e){} }
         if(Date.now() - __lastActivity > 40000){
           var ev;
           try{ ev = new PointerEvent("pointermove", { bubbles: true, cancelable: true, clientX: __lastPX, clientY: __lastPY }); }
@@ -1346,7 +1497,9 @@ try{
    of that URL would land on the portal via middleware. */
 function notify(){
   try{
-    window.parent.postMessage({ type: "pijar-nav", path: window.location.pathname + window.location.search }, "*");
+    /* G-09: address the parent by origin, not "*". The parent is the
+       app on this same origin; a foreign embedder gets nothing. */
+    window.parent.postMessage({ type: "pijar-nav", path: window.location.pathname + window.location.search }, window.location.origin);
   }catch(e){}
 }
 try{
@@ -1369,8 +1522,11 @@ try{
    page; window.location.replace(x) in AutoLoginSchedule, where x can be
    an absolute API-provided URL). Without interception those leave the
    iframe for the raw exam origin — no shim, no stay-put. So:
-   - window.open(Pijar/exam URL) opens the RELAY url instead, so even a
-     new tab loads through the proxy and carries the shim;
+   - window.open() NEVER opens a real browser tab: it asks the parent
+     for a tab INSIDE the web ({type:"pijar-open-tab", path:<relay>}),
+     with a same-frame fallback ~300ms later if the parent does not ack
+     (see __requestInWebTab); an explicit _self/_parent/_top target
+     navigates this frame directly;
    - location.assign/replace/href= are caught by the Navigation API
      "navigate" listener below (they cannot be wrapped directly — see
      the note there) and re-issued through the relay.
@@ -1391,16 +1547,122 @@ function relayLocation(u){
     return prefixRootRelative(u);
   }catch(e){ return u; }
 }
+/* mapAnyUrl: relayLocation PLUS the generic fallback for absolute
+   http(s) URLs to a NON-Pijar host in Pijar mode (H6/H2).
+   relayLocation alone returns those unchanged (relayUrl() is
+   Pijar-only outside generic mode), which let them escape the proxy
+   raw. Navigation paths only (clicks / window.open / forms /
+   Navigation API) — fetch/XHR keep using relayUrl() directly so
+   third-party API calls are untouched. */
+function mapAnyUrl(u){
+  try{
+    if(typeof u !== "string") return u;
+    var r = relayLocation(u);
+    if(r !== u) return r;
+    var a = new URL(u, window.location.href);
+    if(a.origin !== window.location.origin && (a.protocol === "http:" || a.protocol === "https:")){
+      return "/web/" + a.hostname + (a.port ? ":" + a.port : "") + a.pathname + a.search + a.hash;
+    }
+    return u;
+  }catch(e){ return u; }
+}
+/* G-12: blob: URLs created by THIS page (URL.createObjectURL) are tracked
+   so a navigation to one can be told apart from a foreign blob: URL.
+   A blob: document has no shim and shows the parent's "DI LUAR WEB"
+   badge, so only the page's own blobs (a preview/download it built
+   itself) are allowed through same-frame; anything else is blocked.
+   The wrap is installed here, before any page script runs (this shim is
+   the first script), so every blob the page creates is seen. */
+var __ownBlobUrls = {};
+function __isOwnBlobUrl(u){
+  try{ return !!u && !!__ownBlobUrls[u]; }catch(e){ return false; }
+}
 try{
-  var __nativeWindowOpen = window.open.bind(window);
+  if(typeof URL !== "undefined" && typeof URL.createObjectURL === "function"){
+    var __nativeCreateObjectURL = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = function(obj){
+      var u = __nativeCreateObjectURL(obj);
+      try{ if(typeof u === "string") __ownBlobUrls[u] = true; }catch(e){}
+      return u;
+    };
+  }
+  if(typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function"){
+    var __nativeRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+    URL.revokeObjectURL = function(u){
+      try{ delete __ownBlobUrls[u]; }catch(e){}
+      return __nativeRevokeObjectURL(u);
+    };
+  }
+}catch(e){}
+/* Ask the parent to open a new tab INSIDE the web (contract:
+   {type:"pijar-open-tab", path:<relay path>}). A real browser tab is
+   NEVER opened from the shim (H1/H3/H5). The parent acks with
+   {type:"pijar-open-tab-ack", path:<same path>} when it opened the tab;
+   if no ack arrives within ~300ms (parent does not implement the
+   contract, or there is no parent) the current tab navigates to the
+   relay path itself — the link still lands, just in this tab instead of
+   a new one. No parent at all (window.parent === window) navigates
+   immediately without waiting. Relative paths are resolved against
+   this page first so the parent always receives a relay path. */
+function __requestInWebTab(path){
+  try{
+    if(typeof path === "string" && path.charAt(0) !== "/"){
+      var __a = new URL(path, window.location.href);
+      if(__a.origin === window.location.origin) path = __a.pathname + __a.search + __a.hash;
+    }
+  }catch(e){}
+  try{
+    if(window.parent && window.parent !== window){
+      var __acked = false;
+      var __onAck = function(ev){
+        try{
+          /* G-09: only the same-origin parent can ack. Without the
+             origin check any same-origin /web/ page could forge an ack
+             and suppress the same-frame fallback. */
+          if(!ev || ev.origin !== window.location.origin) return;
+          if(ev.data && ev.data.type === "pijar-open-tab-ack" && ev.data.path === path) __acked = true;
+        }catch(e){}
+      };
+      try{ window.addEventListener("message", __onAck); }catch(e){}
+      try{ window.parent.postMessage({ type: "pijar-open-tab", path: path }, window.location.origin); }catch(e){}
+      setTimeout(function(){
+        try{ window.removeEventListener("message", __onAck); }catch(e){}
+        if(!__acked){ try{ window.location.assign(path); }catch(e){} }
+      }, 300);
+      return;
+    }
+  }catch(e){}
+  try{ window.location.assign(path); }catch(e){}
+}
+try{
   window.open = function(url, target, features){
     try{
-      if(typeof url === "string"){
-        var ro = relayLocation(url);
-        if(ro !== url) return __nativeWindowOpen(ro, target, features);
+      if(typeof url === "string" && url !== ""){
+        var ro = mapAnyUrl(url);
+        /* Non-http(s) targets (javascript:/mailto:/tel:/blob:/data:)
+           are not web navigations: do nothing instead of opening a
+           raw browser tab for them. */
+        try{
+          var __oa = new URL(ro, window.location.href);
+          if(__oa.protocol !== "http:" && __oa.protocol !== "https:") return null;
+        }catch(e){}
+        /* Explicit _self/_parent/_top: same-frame navigation, no new
+           tab. Anything else (including no target, which defaults to a
+           new tab) goes through the in-web-tab contract — never the
+           native window.open, which would open a real browser tab
+           (H3) and could be popup-blocked outside a user gesture. */
+        var tgt = typeof target === "string" ? target.toLowerCase() : "_blank";
+        if(tgt === "_self" || tgt === "_parent" || tgt === "_top"){
+          window.location.assign(ro);
+          return window;
+        }
+        __requestInWebTab(ro);
+        return null;
       }
     }catch(e){}
-    return __nativeWindowOpen.apply(window, arguments);
+    /* No usable URL (empty / non-string): return null (popup-blocked
+       semantics) instead of opening a raw browser tab. */
+    return null;
   };
 }catch(e){}
 /* Location.* cannot be wrapped directly — verified in Chrome: the
@@ -1434,13 +1696,34 @@ try{
            (navigationType push/replace: assign/replace/href=/clicks)
            are mapped to the relay. */
         if(e.navigationType === "traverse") return;
+        /* G-12: blob:/data: navigations leave the web (opaque-origin
+           document, no shim, no way back except Home). data: is always
+           blocked; blob: only passes when this page created it (its own
+           preview/download). Checked BEFORE the formData return: a form
+           POST to a data: URL cannot work meaningfully anyway. */
+        try{
+          var __du = new URL(dest);
+          if(__du.protocol === "data:"){ e.preventDefault(); return; }
+          if(__du.protocol === "blob:" && !__isOwnBlobUrl(dest)){ e.preventDefault(); return; }
+        }catch(err){}
+        /* Form navigations (H4): the submit listener below already
+           rewrote form.action to the relay URL before submit, so the
+           destination is already the relay — never preventDefault +
+           re-issue as a GET, or the POST body is lost (405/400 or a
+           failed session creation). Let it run natively. */
+        if(e.formData) return;
+        /* Downloads are not navigations: let them through untouched. */
+        if(e.downloadRequest) return;
         /* Compare as PATHS: relayLocation may return a same-origin path
            for an absolute same-origin destination, so comparing the raw
            strings would claim "different" forever and recurse until the
            stack overflows (each re-issued navigation fires this event
            again). */
         var destPath = dest.indexOf(window.location.origin) === 0 ? dest.slice(window.location.origin.length) : dest;
-        var mapped = relayLocation(dest);
+        /* mapAnyUrl (not relayLocation): an absolute NON-Pijar
+           destination (H6) must be routed through /web/<host>/...,
+           not let through raw. */
+        var mapped = mapAnyUrl(dest);
         var mappedPath = mapped.indexOf(window.location.origin) === 0 ? mapped.slice(window.location.origin.length) : mapped;
         if(mappedPath !== destPath){
           e.preventDefault();
@@ -1450,44 +1733,361 @@ try{
     });
   }
 }catch(e){}
-/* 6. Absolute Pijar links stay inside the iframe. Bubble phase (NOT
-   capture): a client-side router (React Router listens at its root
-   container, below document) gets the click first and preventDefaults it;
-   when it did, stay out of the way so the SPA navigates without a full
-   reload. The old capture-phase handler intercepted every absolute link
-   before the router ever saw it and forced a full iframe reload via
-   location.assign. Only plain left-clicks that would otherwise perform a
-   full navigation are intercepted; modifier / new-tab clicks keep native
-   behaviour. In generic mode every absolute http(s) link is intercepted
-   the same way (via /web/<host>). */
+/* G-13: <meta http-equiv="refresh"> — no explicit handling existed; the
+   Navigation API listener above MAY catch it in Chromium (unprobed), but
+   in browsers without the Navigation API nothing does. A
+   MutationObserver rewrites the refresh URL to the relay as soon as the
+   meta appears (or its content changes), so the refresh itself always
+   lands in-relay. Runs in every browser: it is the only net in
+   non-Chromium, and a second net in Chromium. The rewrite is idempotent
+   (a relay URL maps to itself), so the observer never loops. A meta
+   already parsed before this script runs is rewritten by the startup
+   scan; one inserted later is caught by the observer (a microtask,
+   before the refresh navigation task fires). One non-idempotency to
+ *   guard: mapAnyUrl is NOT idempotent for a Pijar VIRTUAL path in
+ *   generic mode ("/smaspergcikinijakarta/..." re-maps to
+ *   "/web/<host>/smaspergcikinijakarta/..."), so the observer's own
+ *   rewrite would be re-processed into the wrong URL on the next
+ *   mutation. A WeakMap remembers the last content written per element;
+ *   a mutation that only shows our own last write is skipped. */
+var __metaRewriteSeen = null;
+try{ __metaRewriteSeen = new WeakMap(); }catch(e){}
+function __rewriteMetaRefresh(meta){
+  try{
+    if(!meta || meta.tagName !== "META") return;
+    var equiv = (meta.getAttribute("http-equiv") || "").toLowerCase();
+    if(equiv !== "refresh") return;
+    var content = meta.getAttribute("content") || "";
+    try{ if(__metaRewriteSeen && __metaRewriteSeen.get(meta) === content) return; }catch(e){}
+    var m = content.match(/^\\s*([0-9]+(?:\\.[0-9]+)?)\\s*(?:;\\s*url\\s*=\\s*(.+))?$/i);
+    if(!m) return;
+    var urlPart = m[2];
+    if(urlPart === undefined) return; /* delay-only refresh: same URL, harmless */
+    urlPart = urlPart.replace(/^\\s*['"]?/, "").replace(/['"]?\\s*$/, "");
+    if(!urlPart) return;
+    var mapped = mapAnyUrl(urlPart);
+    if(mapped !== urlPart){
+      var __newContent = m[1] + ";url=" + mapped;
+      meta.setAttribute("content", __newContent);
+      try{ if(__metaRewriteSeen) __metaRewriteSeen.set(meta, __newContent); }catch(e){}
+    }
+  }catch(e){}
+}
 try{
-  document.addEventListener("click", function(e){
+  if(window.MutationObserver){
+    var __metaObs = new MutationObserver(function(records){
+      try{
+        for(var i = 0; i < records.length; i++){
+          var r = records[i];
+          if(r.type === "childList"){
+            for(var j = 0; j < r.addedNodes.length; j++){
+              var n = r.addedNodes[j];
+              if(n && n.nodeType === 1){
+                if(n.tagName === "META") __rewriteMetaRefresh(n);
+                else if(n.getElementsByTagName){
+                  var __metas = n.getElementsByTagName("meta");
+                  for(var k = 0; k < __metas.length; k++) __rewriteMetaRefresh(__metas[k]);
+                }
+              }
+            }
+          } else if(r.type === "attributes" && r.target && r.target.nodeType === 1){
+            __rewriteMetaRefresh(r.target);
+          }
+        }
+      }catch(e){}
+    });
+    __metaObs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["content"] });
     try{
-      if(e.defaultPrevented) return;
-      if(e.button !== undefined && e.button !== 0) return;
-      if(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
-      var t = e.target && e.target.closest ? e.target.closest("a[href]") : null;
-      if(!t) return;
-      var href = t.getAttribute("href");
-      if(!href) return;
-      /* Absolute Pijar URL -> its relay; same-origin root-relative URL
-         ("/cbt/...") -> this page's relay base (exam/generic); anything
-         else -> untouched. relayUrl returns null for same-origin URLs,
-         so prefixRootRelative fills that gap. When nothing changes, the
-         click is left entirely alone (router links, in-page anchors). */
-      var r = relayUrl(href);
-      if(r === null) r = prefixRootRelative(href);
-      if(r === href) return;
-      var a = new URL(href, window.location.href);
-      if(__genericMode){
+      var __existingMetas = document.getElementsByTagName("meta");
+      for(var __mi = 0; __mi < __existingMetas.length; __mi++) __rewriteMetaRefresh(__existingMetas[__mi]);
+    }catch(e){}
+  }
+}catch(e){}
+/* G-01 (non-Chromium fallback): without the Navigation API there is NO
+   interception of location.assign/replace/href=, and Location cannot be
+   wrapped — its assign/replace/href are non-configurable own properties
+   (probe-verified: defineProperty throws "Cannot redefine property:
+   assign"; Location.prototype has no assign/href at all). A poll on
+   location.href cannot work either (probe-verified: the getter never
+   reflects a pending navigation — it still returns the current URL 5ms
+   after assign() — so there is nothing to map before the navigation
+   commits and the shim dies with the document). What CAN still be
+   closed from the shim is every DOM-level path: rewrite <a>/<area>
+   hrefs to the relay as soon as they appear in the DOM, so right-click
+   "open in new tab", drag-a-link, and clicks that bypass the bubble
+   handler (capture-phase stopPropagation) still land in-relay instead
+   of the raw origin. The click handler already covers ordinary clicks
+   in every browser; this observer is the net underneath it. Gated to
+   browsers WITHOUT window.navigation so Chromium behaviour is
+   unchanged. A WeakMap remembers the last href written per element, so
+   the observer's own rewrite is never re-processed: mapAnyUrl is NOT
+   idempotent for a Pijar VIRTUAL path in generic mode
+   ("/smaspergcikinijakarta/..." re-maps to
+   "/web/<host>/smaspergcikinijakarta/..."), and without the guard a
+   rewritten siswa link would be mangled into the wrong URL on the next
+   mutation. Code-driven location.* to a raw origin REMAINS OPEN in those
+   browsers from the shim alone — the remaining paths are proxy-side
+   rewriting of location.* in proxied JS text (fragile, proxy realm) or
+   a parent-side watch for the iframe leaving the proxy origin. */
+var __linkRewriteSeen = null;
+try{ __linkRewriteSeen = new WeakMap(); }catch(e){}
+function __rewriteLinkHref(el){
+  try{
+    if(!el || el.nodeType !== 1) return;
+    var tag = (el.tagName || "").toUpperCase();
+    if(tag !== "A" && tag !== "AREA") return;
+    var href = el.getAttribute("href");
+    if(!href || href.charAt(0) === "#") return;
+    try{ if(__linkRewriteSeen && __linkRewriteSeen.get(el) === href) return; }catch(e){}
+    var mapped = mapAnyUrl(href);
+    if(mapped !== href){
+      try{ el.setAttribute("href", mapped); }catch(e){}
+      try{ if(__linkRewriteSeen) __linkRewriteSeen.set(el, mapped); }catch(e2){}
+    }
+  }catch(e){}
+}
+function __rewriteLinkTree(root){
+  try{
+    __rewriteLinkHref(root);
+    if(root.querySelectorAll){
+      var links = root.querySelectorAll("a[href], area[href]");
+      for(var i = 0; i < links.length; i++) __rewriteLinkHref(links[i]);
+    }
+  }catch(e){}
+}
+try{
+  if(!(window.navigation && typeof window.navigation.addEventListener === "function")){
+    /* Marker for the parent/app: this document has no Navigation API,
+       so code-driven location.* navigations cannot be intercepted
+       (G-01). The parent can watch for the iframe leaving the proxy
+       origin and offer recovery; the shim cannot. */
+    try{ document.documentElement.setAttribute("data-pijar-no-nav-api", "1"); }catch(e){}
+    if(window.MutationObserver){
+      var __linkObs = new MutationObserver(function(records){
+        try{
+          for(var i = 0; i < records.length; i++){
+            var r = records[i];
+            if(r.type === "childList"){
+              for(var j = 0; j < r.addedNodes.length; j++){
+                var n = r.addedNodes[j];
+                if(n && n.nodeType === 1) __rewriteLinkTree(n);
+              }
+            } else if(r.type === "attributes" && r.target && r.target.nodeType === 1){
+              __rewriteLinkHref(r.target);
+            }
+          }
+        }catch(e){}
+      });
+      __linkObs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["href"] });
+      try{ __rewriteLinkTree(document.documentElement); }catch(e){}
+    }
+  }
+}catch(e){}
+/* 6. Anchor clicks stay inside the web — every click, every target.
+   H1: a relay URL that is ALREADY same-origin (href="/pijar-api/exam/...")
+   used to fall through untouched, so target="_blank" opened a REAL
+   browser tab. H2: non-Pijar links in Pijar mode fell through the same
+   way (_blank -> raw tab, _self -> iframe X-Frame-Options error). H5:
+   middle-click / Ctrl+Cmd-click returned early and opened the RAW URL
+   in a new tab with no proxy and no shim.
+   So: left click AND middle click (auxclick, button 1 — Chrome fires no
+   "click" for it) AND Ctrl/Cmd/Shift-click are all intercepted, for ANY
+   target. Bubble phase (NOT capture): a client-side router (React
+   Router listens at its root container, below document) gets the click
+   first and preventDefaults it; when it did, stay out of the way so the
+   SPA navigates without a full reload. javascript:/mailto:/tel:/blob:/
+   data: links and in-page anchors are left native. A link that wants a
+   new tab (_blank, middle-click, Ctrl/Cmd/Shift-click) is opened as a
+   tab INSIDE the web via the pijar-open-tab contract — never a real
+   browser tab; anything else navigates this frame through the relay. */
+function __handleAnchorClick(e){
+  try{
+    if(e.defaultPrevented) return;
+    /* "click" carries the left button; "auxclick" the middle one.
+       Right-click (button 2) never navigates by itself. */
+    if(e.type === "auxclick"){
+      if(e.button !== 1) return;
+    } else if(e.button !== undefined && e.button !== 0){
+      return;
+    }
+    var t = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+    if(!t) return;
+    var href = t.getAttribute("href");
+    if(!href) return;
+    /* G-03: effective target — the anchor's own target, else the first
+       <base target> (per spec the base target applies to every link
+       without its own). Needed because a <base target="_top"> makes
+       EVERY relay link escape to the top level otherwise; the same
+       fallback also catches a <base target="_blank">. */
+    var __effTarget = "";
+    try{
+      __effTarget = (t.target || "").toLowerCase();
+      if(!__effTarget){
+        var __baseEl = document.querySelector("base[target]");
+        if(__baseEl) __effTarget = (__baseEl.target || "").toLowerCase();
+      }
+    }catch(err2){}
+    if(href.charAt(0) === "#"){
+      /* G-03 (hash variant): a hash-only link with _top/_parent would
+         navigate the TOP frame; keep the fragment navigation in-frame. */
+      if(__effTarget === "_top" || __effTarget === "_parent"){
         e.preventDefault();
-        window.location.assign(r);
-      } else if(isPijarHost(a.hostname) || a.origin === window.location.origin){
-        e.preventDefault();
-        window.location.assign(r);
+        try{ window.location.assign(href); }catch(err3){}
+      }
+      return;
+    }
+    var a = new URL(href, window.location.href);
+    if(a.protocol !== "http:" && a.protocol !== "https:"){
+      /* G-12: data: never navigates the frame; blob: only when this
+         page created it. javascript:/mailto:/tel: stay native. */
+      if(a.protocol === "data:"){ e.preventDefault(); return; }
+      if(a.protocol === "blob:" && !__isOwnBlobUrl(a.href)){ e.preventDefault(); return; }
+      return;
+    }
+    /* Mapped relay path: Pijar absolute -> /pijar-api/... (or the
+       virtual path for the portal host), same-origin root-relative ->
+       this page's relay base, non-Pijar absolute -> /web/<host>/...
+       (H2/H6). Unchanged only when already a relay path. */
+    var r = mapAnyUrl(href);
+    /* G-06: <a download> must NOT become a navigation — the download
+       would be lost and the page replaced by the file. Let the browser
+       download natively, but rewrite the href to the relay first so the
+       file still comes through the proxy (same-origin, session intact).
+       The rewrite is idempotent (a relay href maps to itself). */
+    if(t.hasAttribute("download")){
+      if(r !== href){ try{ t.setAttribute("href", r); }catch(err4){} }
+      return;
+    }
+    var wantsNewTab = (__effTarget === "_blank") || e.button === 1 || e.ctrlKey || e.metaKey || e.shiftKey;
+    if(r !== href){
+      e.preventDefault();
+      if(wantsNewTab) __requestInWebTab(r);
+      else window.location.assign(r);
+      return;
+    }
+    /* Already a relay/same-origin path (H1): a same-frame click
+       navigates natively and is left alone, but a new-tab click must
+       still go through the in-web-tab contract — otherwise _blank
+       opens a real browser tab. */
+    if(wantsNewTab){
+      e.preventDefault();
+      __requestInWebTab(r);
+      return;
+    }
+    /* G-03: an already-relay href with target _top/_parent would
+       navigate the TOP-LEVEL window to the relay URL — the whole web UI
+       (toolbar/tabs/pill) disappears. Keep it in-frame instead. */
+    if(__effTarget === "_top" || __effTarget === "_parent"){
+      e.preventDefault();
+      window.location.assign(r);
+    }
+  }catch(err){}
+}
+try{
+  document.addEventListener("click", __handleAnchorClick, false);
+  document.addEventListener("auxclick", __handleAnchorClick, false);
+}catch(e){}
+/* 6c. Form POSTs keep their body (H4). A form whose action is an
+   absolute exam/Pijar URL (or any absolute http(s) URL) would submit
+   straight to the raw origin — no proxy, no shim, and a POST the
+   upstream may reject. So a bubble-phase "submit" listener rewrites
+   form.action to the relay URL BEFORE the native submit runs, and the
+   native submit then carries the POST + body intact through the proxy.
+   HTMLFormElement.prototype.submit() is wrapped the same way: it does
+   NOT fire a "submit" event, so without the wrap a programmatic submit
+   would bypass the rewrite. The Navigation API listener above lets
+   form navigations (e.formData) run natively — the rewritten action
+   already points at the relay. */
+function __rewriteFormAction(form){
+  try{
+    if(!form || typeof form.action !== "string" || !form.action) return;
+    var m = mapAnyUrl(form.action);
+    if(m !== form.action){ try{ form.action = m; }catch(e){} }
+  }catch(e){}
+}
+/* G-05: a form's effective target — its own target, else the first
+   <base target> (same fallback as anchors). _blank / named targets must
+   not submit into a real browser tab; _top/_parent (G-26) must not
+   navigate the top window out of the web UI. */
+function __formEffectiveTarget(form){
+  try{
+    var ft = (form.target || "").toLowerCase();
+    if(!ft){
+      var b = document.querySelector("base[target]");
+      if(b) ft = (b.target || "").toLowerCase();
+    }
+    return ft;
+  }catch(e){ return ""; }
+}
+/* Submit the form IN this frame, keeping the POST body: force target
+   _self and call the native submit directly (not form.submit(), which
+   would re-enter the wrapper). */
+function __submitFormInFrame(form){
+  try{ form.target = "_self"; }catch(e){}
+  try{
+    if(typeof __nativeFormSubmit === "function") __nativeFormSubmit.call(form);
+    else form.submit();
+  }catch(e2){}
+}
+/* G-05: divert a _blank/named-target submit into the web — same contract
+   as window.open: ask the parent for an in-web tab (pijar-open-tab; the
+   same-frame GET fallback after ~300ms without an ack is the contract's
+   own). With NO parent at all, keep the POST in-frame instead (a new
+   tab cannot carry a POST body, but a same-frame submit can). */
+function __divertFormSubmit(form){
+  try{
+    if(window.parent && window.parent !== window){
+      __requestInWebTab(form.action);
+      return;
+    }
+  }catch(e){}
+  __submitFormInFrame(form);
+}
+try{
+  document.addEventListener("submit", function(e){
+    try{
+      if(e && e.target && e.target.tagName === "FORM"){
+        var __f = e.target;
+        __rewriteFormAction(__f);
+        /* Skip the diversion when the page already preventDefaulted
+           (an AJAX submit must never open a tab). */
+        if(!e.defaultPrevented){
+          var __ft = __formEffectiveTarget(__f);
+          if(__ft === "_blank" || (__ft !== "" && __ft !== "_self" && __ft !== "_parent" && __ft !== "_top")){
+            e.preventDefault();
+            __divertFormSubmit(__f);
+            return;
+          }
+          /* G-26: _top/_parent would navigate the TOP window out of the
+             web UI. Keep the POST in-frame instead. */
+          if(__ft === "_top" || __ft === "_parent"){
+            e.preventDefault();
+            __submitFormInFrame(__f);
+          }
+        }
       }
     }catch(err){}
   }, false);
+}catch(e){}
+try{
+  var __nativeFormSubmit = HTMLFormElement.prototype.submit;
+  if(typeof __nativeFormSubmit === "function"){
+    HTMLFormElement.prototype.submit = function(){
+      try{
+        __rewriteFormAction(this);
+        var __ft2 = __formEffectiveTarget(this);
+        if(__ft2 === "_blank" || (__ft2 !== "" && __ft2 !== "_self" && __ft2 !== "_parent" && __ft2 !== "_top")){
+          __divertFormSubmit(this);
+          return;
+        }
+        if(__ft2 === "_top" || __ft2 === "_parent"){
+          __submitFormInFrame(this);
+          return;
+        }
+      }catch(e){}
+      return __nativeFormSubmit.apply(this, arguments);
+    };
+  }
 }catch(e){}
 /* Initial sync once loaded. */
 try{
