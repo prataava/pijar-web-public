@@ -929,6 +929,42 @@ body {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+/* TERJEMAH SELEKSI (Des 2026): isi sheet mode "translate" — teks asli
+   kecil abu-abu, terjemahan besar, tombol salin. Footer memakai
+   .gsheet-source yang sudah ada. */
+.gsheet-translation {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 16px 8px;
+}
+.gsheet-tr-original {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #5f6368;
+}
+.gsheet-tr-text {
+  font-size: 17px;
+  line-height: 1.55;
+  color: #202124;
+  font-weight: 500;
+}
+.gsheet-tr-copy {
+  align-self: flex-start;
+  border: 1px solid #dadce0;
+  border-radius: 999px;
+  background: #fff;
+  color: #1a73e8;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+.gsheet-tr-copy:hover,
+.gsheet-tr-copy:focus-visible {
+  background: #e8f0fe;
+}
 .gsheet-source {
   padding: 10px 16px 14px;
   font-size: 12px;

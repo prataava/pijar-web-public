@@ -22,6 +22,11 @@ import type { NextRequest } from "next/server";
  * rewrites it to /pijar/portal/api/gsearch and the sheet gets Pijar HTML
  * instead of JSON. Only this exact path is excluded, not /api/* (the
  * Pijar SPA has no /api/gsearch route of its own).
+ * OCR (Des 2026, §12b): /ocr/* is this app's own Tesseract.js vendor
+ * bundle (public/ocr/) — without this exclusion the middleware rewrites
+ * it to /pijar/portal/ocr/... and the worker/wasm/lang files come back
+ * as Pijar login HTML (or upstream nginx 404), so OCR silently never
+ * loads. Same trap as /api/translate before it got its exclusion.
  * P2-6: standard non-Pijar paths (/favicon.ico, /robots.txt, the manifest,
  * /.well-known/*) are also excluded — they used to be rewritten to the
  * portal and fire a slow upstream 404 on every page load.
@@ -92,6 +97,8 @@ export function middleware(req: NextRequest) {
     pathname === "/" ||
     pathname === "/shim.js" ||
     pathname === "/api/gsearch" ||
+    pathname === "/api/translate" ||
+    pathname.startsWith("/ocr/") ||
     pathname.startsWith("/_next") ||
     pathname.startsWith("/pijar") ||
     pathname.startsWith("/web") ||
@@ -157,7 +164,7 @@ export const config = {
   // /pijar/portal/pijar-api/* must reach middleware so the rescue branch
   // above can redirect them to the real relay.
   matcher: [
-    "/((?!_next|pijar|web|shim\\.js|favicon\\.ico|robots\\.txt|manifest\\.webmanifest|\\.well-known).*)",
+    "/((?!_next|pijar|web|ocr|shim\\.js|favicon\\.ico|robots\\.txt|manifest\\.webmanifest|\\.well-known).*)",
     "/pijar/portal/web/:path*",
     "/pijar/portal/pijar-api/:path*",
   ],

@@ -22,6 +22,19 @@ const nextConfig: NextConfig = {
         ],
       },
       {
+        // Aset OCR Tesseract.js (public/ocr/*): file statis berversi
+        // konten — wasm + traineddata tidak berubah tanpa ganti pin
+        // versi; immutable aman (hemat ~5,8 MB di kunjungan ulang;
+        // traineddata juga di-cache IndexedDB oleh Tesseract).
+        source: "/ocr/:path*",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=31536000, immutable",
+          },
+        ],
+      },
+      {
         // Static brand assets, no user data: revalidating them on every
         // fresh visit (Next's default `public, max-age=0`) buys nothing.
         // 1 day + SWR; a rebrand would take at most a day to propagate.

@@ -1393,8 +1393,16 @@ function __forceSelectable(el){
 function __forceSelectableTree(root){
   try{
     __forceSelectable(root);
-    var all = root.getElementsByTagName ? root.getElementsByTagName("*") : [];
-    for(var i = 0; i < all.length; i++) __forceSelectable(all[i]);
+    var all = null;
+    try{ all = root.getElementsByTagName ? root.getElementsByTagName("*") : (root.querySelectorAll ? root.querySelectorAll("*") : []); }catch(e){ all = []; }
+    for(var i = 0; i < all.length; i++){
+      __forceSelectable(all[i]);
+      /* Shadow DOM (P1): paksa juga di dalam shadow root, termasuk
+         bersarang — TreeWalker/getElementsByTagName dokumen luar tidak
+         pernah masuk ke shadow tree. */
+      try{ if(all[i].shadowRoot) __forceSelectableTree(all[i].shadowRoot); }catch(e){}
+    }
+    try{ if(root.shadowRoot) __forceSelectableTree(root.shadowRoot); }catch(e){}
   }catch(e){}
 }
 try{
@@ -2110,6 +2118,40 @@ try{
   var __gselLast = "";
   var __gselLastAt = 0;
   var __gselTimer = 0;
+  var __gselSaved = { text: "", at: 0 };
+  /* Shadow DOM (P1): kumpulkan semua shadow root (termasuk bersarang)
+     di dokumen ini. Dipakai untuk membaca seleksi di dalam shadow tree
+     (window.getSelection tidak mencakupnya) dan memasang listener
+     selectionchange di tiap shadow root. */
+  function __gselShadowRoots(){
+    var out = [];
+    try{
+      var stack = [document.documentElement];
+      while(stack.length){
+        var r = stack.pop();
+        if(!r) continue;
+        var els = null;
+        try{ els = r.querySelectorAll ? r.querySelectorAll("*") : []; }catch(e){ els = []; }
+        for(var i = 0; i < els.length; i++){
+          var sr = null;
+          try{ sr = els[i].shadowRoot; }catch(e){}
+          if(sr){ out.push(sr); stack.push(sr); }
+        }
+      }
+    }catch(e){}
+    return out;
+  }
+  function __gselAttachShadow(){
+    try{
+      var roots = __gselShadowRoots();
+      for(var i = 0; i < roots.length; i++){
+        var sr = roots[i];
+        if(!sr || sr.__gselAttached) continue;
+        try{ sr.__gselAttached = true; }catch(e){}
+        try{ if(typeof __addInternal === "function"){ __addInternal(sr, "selectionchange", __gselSchedule); __addInternal(sr, "mouseup", __gselSchedule); } }catch(e){}
+      }
+    }catch(e){}
+  }
   function __gselReport(){
     try{
       var text = "";
@@ -2129,6 +2171,23 @@ try{
           var rr = rg.getBoundingClientRect();
           if(rr) rect = { left: rr.left, top: rr.top, right: rr.right, bottom: rr.bottom, width: rr.width, height: rr.height };
         }
+        /* Shadow DOM: seleksi di dalam shadow root tidak terlihat
+           window.getSelection() — baca shadowRoot.getSelection(). */
+        if(!text){
+          try{
+            var __sroots = __gselShadowRoots();
+            for(var __si = 0; __si < __sroots.length && !text; __si++){
+              var __ss = null;
+              try{ __ss = __sroots[__si].getSelection ? __sroots[__si].getSelection() : null; }catch(e){}
+              if(__ss && __ss.rangeCount > 0 && !__ss.isCollapsed){
+                text = __ss.toString();
+                var __srg = __ss.getRangeAt(0);
+                var __srr = __srg.getBoundingClientRect();
+                if(__srr) rect = { left: __srr.left, top: __srr.top, right: __srr.right, bottom: __srr.bottom, width: __srr.width, height: __srr.height };
+              }
+            }
+          }catch(e){}
+        }
       }
       /* PERINGATAN escape: file ini adalah template literal — backslash
          HARUS digandakan (\\s), seperti pola lain di shim ini. /\s/ yang
@@ -2145,10 +2204,14 @@ try{
       if(key === __gselLast && now - __gselLastAt < 400) return;
       __gselLast = key;
       __gselLastAt = now;
+      /* Simpan seleksi terakhir — dipakai penangkap capture-mouseup
+         bila situs menghapus seleksi sebelum laporan dibaca (P2). */
+      try{ __gselSaved = { text: t, at: now }; }catch(e){}
       window.parent.postMessage({ type: "pijar-selection", text: t, rect: rect, vw: window.innerWidth, vh: window.innerHeight }, window.location.origin);
     }catch(e){}
   }
   function __gselSchedule(){
+    try{ __gselAttachShadow(); }catch(e){}
     try{ if(__gselTimer) window.clearTimeout(__gselTimer); }catch(e){}
     __gselTimer = window.setTimeout(__gselReport, 120);
   }
@@ -2157,6 +2220,953 @@ try{
       __addInternal(document, "selectionchange", __gselSchedule);
       __addInternal(document, "mouseup", __gselSchedule);
       __addInternal(document, "touchend", __gselSchedule);
+      /* P2 — tangkap seleksi SEBELUM situs menghapusnya: baca di fase
+         capture mouseup (berjalan sebelum handler bubble situs yang
+         membersihkan seleksi); bila seleksi sudah kosong tapi ada
+         seleksi terakhir <2 dtk, laporkan yang terakhir. Hanya baca —
+         TIDAK pernah preventDefault / memblokir mouseup. */
+      __addInternal(document, "mouseup", function(){
+        try{
+          var __sel = null;
+          try{ __sel = window.getSelection ? window.getSelection() : null; }catch(e){}
+          var __cur = "";
+          try{ __cur = __sel ? __sel.toString() : ""; }catch(e){}
+          if(!__cur || !__cur.trim()){
+            if(__gselSaved.text && Date.now() - __gselSaved.at < 2000){
+              window.parent.postMessage({ type: "pijar-selection", text: __gselSaved.text, rect: null, vw: window.innerWidth, vh: window.innerHeight }, window.location.origin);
+            }
+          }
+        }catch(e){}
+      }, true);
+      __gselAttachShadow();
+    }
+  }catch(e){}
+}catch(e){}
+/* 12. Page translate (Des 2026): terjemah SELURUH HALAMAN paksa di tempat.
+   Parent yang fetch ke /api/translate; shim hanya mengumpulkan teks,
+   menerima hasil, dan mengganti nodeValue text node di tempat — lalu bisa
+   mengembalikan teks asli (toggle). Protokol postMessage (same-origin,
+   origin dicek seperti pijar-desktop-mode):
+     parent -> shim  { type: "pijar-translate", action: "collect"|"apply"|"apply-ocr"|"restore", requestId, items? }
+     shim -> parent  { type: "pijar-translate-collect", requestId, items: [{id, text}], total, done, more? }
+                     { type: "pijar-translate-state", enabled, done, total }
+                     { type: "pijar-translate-images"|"pijar-translate-ocr", requestId, ... } (§12b)
+   Id node berupa string "prefix:n" (prefix = jalur frame: "0" dokumen
+   ini, "0.1" iframe ke-1, dst.) supaya unik lintas dokumen bersarang.
+   "collect": deep walk — TreeWalker + shadowRoot (termasuk bersarang)
+   + <iframe> same-origin; atribut alt/title/placeholder ikut
+   dikumpulkan; gambar/canvas terlihat di-OCR di §12b (bukan di sini).
+   "more:true" = collect susulan dari
+   observer: node baru yang teksnya belum dikenal, parent fetch batch
+   tambahan. Shim ini juga MENERUSKAN pijar-selection /
+   pijar-translate-collect / pijar-translate-state /
+   pijar-translate-images / pijar-translate-ocr dari <iframe> di
+   dalamnya ke window.parent (forwarder __trForward).
+   "apply": ganti HANYA nodeValue text node (BUKAN textContent induk —
+   mengganti textContent menghancurkan child React); teks asli disimpan
+   sekali di WeakMap __trOriginal supaya React tidak bisa menghapusnya
+   lewat DOM. Spasi di ujung teks asli dipertahankan (terjemahan API
+   umumnya tanpa spasi ujung; tanpa ini kata di seberang elemen inline
+   menempel).
+   "restore": kembalikan semua nodeValue dari WeakMap.
+   React SPA (Pijar) me-render ulang dan menimpa nodeValue / membuat text
+   node BARU dengan teks asli — karena itu __trObs (MutationObserver
+   terpisah dari __selObs) menerapkan lagi terjemahan yang tersimpan:
+   node lama yang ditimpa dikembalikan ke terjemahan, node baru yang
+   teks aslinya sudah pernah diterjemahkan langsung diterjemahkan
+   (peta teks-asli -> terjemahan). Tulis HANYA bila berbeda, seperti
+   pola __forceSelectable, supaya observer sendiri tidak looping.
+   Listener didaftarkan lewat __addInternal supaya lolos dari blokir
+   listener shim sendiri. */
+try{
+  var __trOriginal = new WeakMap();
+  var __trIdByNode = new WeakMap();
+  var __trNodeById = {};
+  var __trTranslatedById = {};
+  var __trByOriginal = {};
+  var __trNextId = 1;
+  var __trEnabled = false;
+  var __trTotal = 0;
+  var __trObsTimer = 0;
+  var __trLastRequestId = 0;
+  /* Atribut (P3): alt/title/placeholder dikumpulkan + diterjemahkan
+     seperti text node — id "attr:<n>", asal disimpan di __trAttrOrig
+     supaya restore bisa mengembalikan nilai atribut. */
+  var __trAttrById = {};
+  var __trAttrOrig = {};
+  var __trNextAttrId = 1;
+  /* Asal atribut PER ELEMEN (bukan per collect): tanpa ini collect
+     ulang membaca nilai atribut yang SUDAH diterjemahkan sebagai
+     "asal" baru — teks Indonesia itu lalu dianggap teks BARU di
+     setiap recollect, diterjemahkan lagi, dan recollect tidak pernah
+     berhenti (di mode stub alt tumbuh "[ID] [ID] …" tanpa henti).
+     WeakMap el -> {attr: nilai-asli-pertama}; __trRestore tetap
+     mengembalikan atribut ke nilai ini. */
+  var __trAttrOrigMap = null;
+  try{ __trAttrOrigMap = new WeakMap(); }catch(e){}
+  /* Penanda teks-baru yang sudah dikirim sebagai collect-more, supaya
+     satu teks yang gagal diterjemahkan tidak dikirim ulang tiap mutasi. */
+  var __trMoreSent = {};
+  function __trCountTranslated(){
+    var n = 0;
+    try{ for(var k in __trTranslatedById){ if(Object.prototype.hasOwnProperty.call(__trTranslatedById, k)) n++; } }catch(e){}
+    return n;
+  }
+  function __trCountKnown(){
+    var n = 0;
+    try{ for(var k in __trNodeById){ if(Object.prototype.hasOwnProperty.call(__trNodeById, k)) n++; } }catch(e){}
+    try{ for(var k in __trAttrById){ if(Object.prototype.hasOwnProperty.call(__trAttrById, k)) n++; } }catch(e){}
+    return n;
+  }
+  function __trSendState(){
+    try{
+      window.parent.postMessage({ type: "pijar-translate-state", enabled: __trEnabled, done: __trCountTranslated(), total: __trTotal }, window.location.origin);
+    }catch(e){}
+  }
+  /* Id node: string "prefix:n" — prefix adalah jalur frame ("0" =
+     dokumen ini, "0.1" = iframe ke-1 di dokumen ini, dst.) supaya id
+     unik lintas dokumen bersarang dan apply bisa dirutekan balik.
+     Protokol parent<->shim: parent menerima id string maupun number
+     lama; shim selalu memakai string. */
+  function __trNodeId(node, prefix){
+    try{
+      var id = __trIdByNode.get(node);
+      if(id) return id;
+      id = (prefix || "0") + ":" + (__trNextId++);
+      __trIdByNode.set(node, id);
+      __trNodeById[id] = node;
+      return id;
+    }catch(e){ return ""; }
+  }
+  /* Jalan rekursif ke SEMUA text node di satu root: TreeWalker biasa
+     + ulangi di tiap shadowRoot yang ditemukan (termasuk bersarang).
+     cb(node, prefix) — prefix diteruskan dari pemanggil (jalur frame). */
+  function __trWalkDeep(root, prefix, cb){
+    try{
+      var stack = [root];
+      while(stack.length){
+        var r = stack.pop();
+        if(!r) continue;
+        try{
+          var __od = (r.ownerDocument || document);
+          var walker = __od.createTreeWalker(r, NodeFilter.SHOW_TEXT, null);
+          var node = walker.nextNode();
+          while(node){ try{ cb(node, prefix); }catch(e){} node = walker.nextNode(); }
+        }catch(e){}
+        try{
+          var els = r.querySelectorAll ? r.querySelectorAll("*") : [];
+          for(var i = 0; i < els.length; i++){
+            var sr = null;
+            try{ sr = els[i].shadowRoot; }catch(e){}
+            if(sr){ stack.push(sr); try{ __trObserveShadow(sr); }catch(e){} }
+          }
+        }catch(e){}
+        try{ if(r.shadowRoot){ stack.push(r.shadowRoot); try{ __trObserveShadow(r.shadowRoot); }catch(e){} } }catch(e){}
+      }
+    }catch(e){}
+  }
+  /* Amati mutasi di dalam shadow root / dokumen iframe supaya teks
+     baru di sana ikut memicu re-apply (observer dokumen luar tidak
+     melihat ke dalam shadow tree maupun dokumen iframe). */
+  function __trObserveShadow(sr){
+    try{
+      if(!sr || sr.__trObserved) return;
+      sr.__trObserved = true;
+      if(window.MutationObserver){
+        var o = new MutationObserver(function(){ try{ __trObsSchedule(); }catch(e){} });
+        o.observe(sr, { childList: true, subtree: true, characterData: true });
+      }
+    }catch(e){}
+  }
+  function __trObserveDoc(doc){
+    try{
+      if(!doc || !doc.documentElement || doc.documentElement.__trObserved) return;
+      doc.documentElement.__trObserved = true;
+      if(window.MutationObserver){
+        var o = new MutationObserver(function(){ try{ __trObsSchedule(); }catch(e){} });
+        o.observe(doc.documentElement, { childList: true, subtree: true, characterData: true });
+      }
+    }catch(e){}
+  }
+  function __trSkip(node){
+    try{
+      var el = node.parentElement;
+      while(el){
+        var tn = el.tagName;
+        if(tn === "SCRIPT" || tn === "STYLE" || tn === "NOSCRIPT" || tn === "TEXTAREA") return true;
+        try{ if(el.isContentEditable) return true; }catch(e){}
+        /* Overlay OCR (§12b): teks terjemahan di dalam div overlay
+           BUKAN teks halaman — jangan dikumpulkan/diterjemahkan ulang
+           (tanpa ini overlay "Rubah cokelat…" terkumpul sebagai teks
+           baru lalu diterjemahkan lagi jadi "[ID] Rubah cokelat…"). */
+        try{ if(el.getAttribute && el.getAttribute("data-tr-ocr-line")) return true; }catch(e){}
+        el = el.parentElement;
+      }
+    }catch(e){}
+    return false;
+  }
+  function __trVisible(node){
+    try{
+      var el = node.parentElement;
+      if(!el) return false;
+      var rects = el.getClientRects();
+      return !!(rects && rects.length > 0);
+    }catch(e){ return true; }
+  }
+  function __trWrap(orig, translated){
+    try{
+      var lead = "";
+      var trail = "";
+      var m1 = (orig || "").match(/^\\s*/);
+      var m2 = (orig || "").match(/\\s*$/);
+      if(m1) lead = m1[0];
+      if(m2) trail = m2[0];
+      return lead + translated + trail;
+    }catch(e){ return translated; }
+  }
+  /* Kumpulkan dari SATU dokumen: text node (deep walk: shadow DOM)
+     + atribut alt/title/placeholder (P3, tanpa OCR) + rekursi ke
+     <iframe> same-origin (P1 — iframe bersarang ikut terkumpul dengan
+     prefix frame supaya apply bisa dirutekan balik). */
+  function __trCollectFromDoc(doc, prefix, items){
+    try{
+      if(!doc) return;
+      var root = doc.body || doc.documentElement;
+      if(root && doc.createTreeWalker){
+        __trWalkDeep(root, prefix, function(node, pfx){
+          try{
+            var val = node.nodeValue || "";
+            if(val.trim() && !__trSkip(node) && __trVisible(node)){
+              var orig = "";
+              try{ orig = __trOriginal.get(node) || ""; }catch(e){}
+              var id = __trNodeId(node, pfx);
+              if(id) items.push({ id: id, text: (orig || val).trim() });
+            }
+          }catch(e){}
+        });
+      }
+      /* Atribut: alt/title/placeholder di semua elemen, termasuk yang
+         di dalam shadow root (dikumpulkan lewat walk yang sama). */
+      try{
+        var stack = [root];
+        while(stack.length){
+          var r = stack.pop();
+          if(!r) continue;
+          var els = [];
+          try{ if(r.nodeType === 1) els.push(r); }catch(e){}
+          try{ var q = r.querySelectorAll ? r.querySelectorAll("*") : []; for(var qi = 0; qi < q.length; qi++) els.push(q[qi]); }catch(e){}
+          for(var ei = 0; ei < els.length; ei++){
+            var el = els[ei];
+            try{ if(el.shadowRoot) stack.push(el.shadowRoot); }catch(e){}
+            /* Overlay OCR (§12b): atribut title div overlay (= teks
+               terjemahan) bukan teks halaman — jangan dikumpulkan. */
+            try{ if(el.getAttribute && el.getAttribute("data-tr-ocr-line")) continue; }catch(e){}
+            var attrs = ["alt", "title", "placeholder"];
+            for(var ai = 0; ai < attrs.length; ai++){
+              try{
+                var an = attrs[ai];
+                var av = el.getAttribute ? el.getAttribute(an) : null;
+                if(typeof av !== "string" || !av.trim()) continue;
+                /* Asal = nilai PERTAMA kali atribut ini dilihat (lihat
+                   __trAttrOrigMap): nilai yang sudah diterjemahkan
+                   jangan jadi "asal" baru di collect ulang. */
+                var storedOrig = av;
+                try{
+                  if(__trAttrOrigMap){
+                    var perEl = __trAttrOrigMap.get(el);
+                    if(!perEl){ perEl = {}; __trAttrOrigMap.set(el, perEl); }
+                    if(typeof perEl[an] === "string") storedOrig = perEl[an];
+                    else perEl[an] = av;
+                  }
+                }catch(e){}
+                var aid = "attr:" + (__trNextAttrId++);
+                __trAttrById[aid] = el;
+                __trAttrOrig[aid] = { el: el, attr: an, orig: storedOrig };
+                items.push({ id: aid, text: storedOrig.trim() });
+              }catch(e){}
+            }
+          }
+        }
+      }catch(e){}
+      /* Iframe bersarang same-origin: kumpulkan langsung dari
+         contentDocument (tanpa menunggu shim di dalam iframe). */
+      try{
+        var frames = doc.querySelectorAll ? doc.querySelectorAll("iframe") : [];
+        for(var fi = 0; fi < frames.length; fi++){
+          try{
+            var cdoc = frames[fi].contentDocument;
+            if(cdoc){ __trObserveDoc(cdoc); __trCollectFromDoc(cdoc, prefix + "." + fi, items); }
+          }catch(e){}
+        }
+      }catch(e){}
+    }catch(e){}
+  }
+  function __trCollect(){
+    var items = [];
+    try{ __trCollectFromDoc(document, "0", items); }catch(e){}
+    return items;
+  }
+  function __trApply(items){
+    try{
+      if(!items) return;
+      for(var i = 0; i < items.length; i++){
+        try{
+          var it = items[i];
+          if(!it || (typeof it.id !== "string" && typeof it.id !== "number") || typeof it.translated !== "string") continue;
+          /* Item atribut: kembalikan ke atributnya (bukan text node). */
+          var ainfo = __trAttrOrig[it.id];
+          if(ainfo){
+            try{
+              if(typeof ainfo.orig === "string") ainfo.el.setAttribute(ainfo.attr, it.translated);
+              __trTranslatedById[it.id] = it.translated;
+              try{ __trByOriginal[ainfo.orig.trim()] = it.translated; }catch(e){}
+            }catch(e){}
+            continue;
+          }
+          var node = __trNodeById[it.id];
+          if(!node) continue;
+          var cur = node.nodeValue || "";
+          try{ if(!__trOriginal.has(node)) __trOriginal.set(node, cur); }catch(e){}
+          var orig = "";
+          try{ orig = __trOriginal.get(node) || cur; }catch(e){}
+          __trTranslatedById[it.id] = it.translated;
+          try{ __trByOriginal[orig.trim()] = it.translated; }catch(e){}
+          var next = __trWrap(orig, it.translated);
+          if(cur !== next) node.nodeValue = next;
+        }catch(e){}
+      }
+      __trEnabled = true;
+      __trTotal = __trCountKnown();
+      __trSendState();
+    }catch(e){}
+  }
+  /* OCR teks-gambar/canvas (§12b, Des 2026): Tesseract.js v6.0.1
+     self-hosted (/ocr/*) — worker HARUS di dokumen yang sama dengan
+     gambarnya, jadi SEMUA OCR jalan di shim (iframe), bukan parent.
+     Protokol (tambahan dari §12):
+       shim -> parent  { type: "pijar-translate-images", requestId,
+                         images: [{id, kind, alt}] }
+                       = "ada gambar terlihat, OCR sedang dimuat"
+                       (parent menampilkan toast "Memuat OCR…").
+       shim -> parent  { type: "pijar-translate-ocr", requestId, imageId,
+                         lines: [{text, conf, bbox:{x0,y0,x1,y1}}],
+                         imgW, imgH }
+                       = satu gambar selesai di-OCR (per baris).
+       parent -> shim  { type: "pijar-translate", action: "apply-ocr",
+                         requestId, imageId,
+                         lines: [{text, translated, bbox, imgW, imgH}] }
+                       = terjemahan per baris; shim menempelkan SATU
+                       div absolut per BARIS di atas gambar (per-kata
+                       tidak layak: kata Indonesia lebih panjang).
+     Lazy-load: worker hanya dibuat saat collect menemukan ≥1 gambar
+     terlihat yang belum ter-cache; traineddata di-cache IndexedDB
+     oleh Tesseract sendiri. Cache shim per src+ukuran (canvas:
+     + sidik jari dataURL) supaya toggle on/off tidak OCR ulang.
+     Batasan: maks 20 gambar/aktivasi (yang terlihat dulu), lewati
+     gambar >2000 px (downscale ke maks 1600 px), OCR sekuensial
+     1 worker, timeout ~15 dtk/gambar — gagal = gambar dilewati
+     diam-diam, teks halaman tetap diterjemahkan. conf rata-rata
+     <60 (atau OCR kosong) + ada alt = alt dipakai sebagai satu
+     baris fallback menutupi gambar. Overlay disimpan di
+     __trOcrOverlayById supaya __trRestore() menghapusnya; wrapper
+     position:relative dilepas lagi saat restore. Gambar di <iframe>
+     bersarang dikumpulkan langsung dari contentDocument (seperti
+     teks di __trCollectFromDoc) — shim di dalam iframe itu TIDAK
+     menjalankan OCR sendiri karena collect tidak diteruskan ke bawah.
+     "apply-ocr" yang id-nya bukan milik dokumen ini diteruskan ke
+     bawah (jaga-jaga) supaya tetap sampai ke shim pemilik gambar. */
+  var __trOcrCache = {};
+  var __trOcrById = {};
+  var __trOcrOverlayById = {};
+  var __trOcrNextId = 1;
+  var __trOcrWorker = null;
+  var __trOcrWorkerPromise = null;
+  var __trOcrFailed = false;
+  var __trOcrBusy = false;
+  function __trOcrHash(s){
+    var h = 0;
+    try{
+      for(var i = 0; i < s.length; i += 7){ h = (h * 31 + s.charCodeAt(i)) % 1000000007; }
+    }catch(e){}
+    return String(h);
+  }
+  function __trOcrVisibleEl(el){
+    try{
+      if(!el || !el.getClientRects) return false;
+      var r = el.getBoundingClientRect();
+      if(!r || r.width < 40 || r.height < 12) return false;
+      var rects = el.getClientRects();
+      if(!rects || rects.length === 0) return false;
+      var cs = null;
+      try{ cs = (el.ownerDocument.defaultView || window).getComputedStyle(el); }catch(e){}
+      if(cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      return true;
+    }catch(e){ return false; }
+  }
+  function __trCollectImagesFromDoc(doc, out){
+    try{
+      if(!doc || out.length >= 20) return;
+      var stack = [doc.body || doc.documentElement];
+      while(stack.length && out.length < 20){
+        var r = stack.pop();
+        if(!r) continue;
+        var els = [];
+        try{ if(r.nodeType === 1) els.push(r); }catch(e){}
+        try{
+          var q = r.querySelectorAll ? r.querySelectorAll("img,canvas") : [];
+          for(var qi = 0; qi < q.length; qi++) els.push(q[qi]);
+        }catch(e){}
+        for(var ei = 0; ei < els.length; ei++){
+          if(out.length >= 20) break;
+          var el = els[ei];
+          try{
+            var tn = (el.tagName || "").toUpperCase();
+            if(tn !== "IMG" && tn !== "CANVAS") continue;
+            if(!__trOcrVisibleEl(el)) continue;
+            var w = 0, h = 0, src = "";
+            if(tn === "IMG"){
+              if(!el.complete || !el.naturalWidth) continue;
+              w = el.naturalWidth; h = el.naturalHeight;
+              src = el.currentSrc || el.src || "";
+            } else {
+              w = el.width || 0; h = el.height || 0;
+              src = "canvas";
+            }
+            if(!w || !h) continue;
+            /* Id STABIL per elemen (bukan counter per collect): tanpa
+               ini recollect memberi id baru ke gambar yang sama,
+               cache-hit terkirim ulang, dedupe parent (per imageId)
+               gagal, dan __trOcrApply menempelkan overlay GANDA di
+               atas gambar yang sama. Id disimpan di elemen; elemen
+               baru hasil re-render SPA wajar mendapat id baru (cache
+               tetap kena via kunci src+ukuran). */
+            var id = "";
+            try{ id = el.__trOcrId || ""; }catch(e){}
+            if(!id){
+              id = "img:" + (__trOcrNextId++);
+              try{ el.__trOcrId = id; }catch(e){}
+            }
+            __trOcrById[id] = el;
+            var alt = "";
+            try{ alt = (el.getAttribute && el.getAttribute("alt")) || ""; }catch(e){}
+            out.push({ id: id, kind: tn === "IMG" ? "img" : "canvas", src: src, alt: alt, w: w, h: h });
+          }catch(e){}
+        }
+        try{
+          var all = r.querySelectorAll ? r.querySelectorAll("*") : [];
+          for(var ai = 0; ai < all.length; ai++){
+            try{ if(all[ai].shadowRoot) stack.push(all[ai].shadowRoot); }catch(e){}
+          }
+        }catch(e){}
+      }
+      /* Iframe bersarang same-origin: seperti teks, kumpulkan
+         langsung dari contentDocument. */
+      try{
+        var frames = doc.querySelectorAll ? doc.querySelectorAll("iframe") : [];
+        for(var fi = 0; fi < frames.length; fi++){
+          try{
+            var cdoc = frames[fi].contentDocument;
+            if(cdoc && out.length < 20) __trCollectImagesFromDoc(cdoc, out);
+          }catch(e){}
+        }
+      }catch(e){}
+    }catch(e){}
+  }
+  function __trCollectImages(){
+    var out = [];
+    try{ __trCollectImagesFromDoc(document, out); }catch(e){}
+    return out;
+  }
+  function __trOcrCacheKeyFor(img){
+    try{
+      var el = __trOcrById[img.id];
+      if(img.kind === "canvas" && el){
+        var fp = "";
+        try{ fp = __trOcrHash(el.toDataURL("image/png").slice(0, 4096)); }catch(e){ fp = "x"; }
+        return "canvas|" + fp + "|" + img.w + "x" + img.h;
+      }
+      var srcKey = img.src || "";
+      if(srcKey.indexOf("data:") === 0) srcKey = "data:" + __trOcrHash(srcKey);
+      return img.kind + "|" + srcKey + "|" + img.w + "x" + img.h;
+    }catch(e){ return img.id; }
+  }
+  function __trOcrLoadScript(){
+    return new Promise(function(resolve){
+      try{
+        if(window.Tesseract){ resolve(true); return; }
+        var s = document.createElement("script");
+        var done = false;
+        var finish = function(ok){ if(!done){ done = true; resolve(ok); } };
+        s.onload = function(){ finish(true); };
+        s.onerror = function(){ finish(false); };
+        s.src = "/ocr/tesseract.min.js";
+        (document.head || document.documentElement).appendChild(s);
+        window.setTimeout(function(){ finish(!!window.Tesseract); }, 15000);
+      }catch(e){ resolve(false); }
+    });
+  }
+  function __trOcrLoadWorker(){
+    if(__trOcrWorker) return Promise.resolve(__trOcrWorker);
+    if(__trOcrWorkerPromise) return __trOcrWorkerPromise;
+    __trOcrWorkerPromise = __trOcrLoadScript().then(function(ok){
+      if(!ok || !window.Tesseract || !window.Tesseract.createWorker) throw new Error("tesseract-load-failed");
+      return Promise.race([
+        window.Tesseract.createWorker("eng+ind", 1, {
+          workerPath: "/ocr/worker.min.js",
+          corePath: "/ocr/tesseract-core-simd-lstm.js",
+          langPath: "/ocr/lang/",
+          workerBlobURL: false
+        }),
+        new Promise(function(_, rej){ window.setTimeout(function(){ rej(new Error("ocr-worker-timeout")); }, 25000); })
+      ]);
+    }).then(function(w){
+      __trOcrWorker = w;
+      return w;
+    }).catch(function(e){
+      __trOcrFailed = true;
+      __trOcrWorkerPromise = null;
+      return null;
+    });
+    return __trOcrWorkerPromise;
+  }
+  function __trOcrSourceFor(el, img){
+    try{
+      var maxSide = 1600;
+      var w = img.w, h = img.h;
+      if(w <= 2000 && h <= 2000) return { src: el, w: w, h: h };
+      var scale = Math.min(maxSide / w, maxSide / h);
+      var nw = Math.max(1, Math.round(w * scale));
+      var nh = Math.max(1, Math.round(h * scale));
+      var cv = (el.ownerDocument || document).createElement("canvas");
+      cv.width = nw; cv.height = nh;
+      var ctx = cv.getContext("2d");
+      if(!ctx) return { src: el, w: w, h: h };
+      ctx.drawImage(el, 0, 0, nw, nh);
+      return { src: cv, w: nw, h: nh };
+    }catch(e){ return { src: el, w: img.w, h: img.h }; }
+  }
+  /* v6: recognize() polos TIDAK mengembalikan data.words/blocks —
+     harus {text:true, blocks:true}, lalu kata+bbox dari
+     blocks -> paragraphs -> lines -> words. */
+  function __trOcrLinesFromBlocks(blocks){
+    var lines = [];
+    try{
+      (blocks || []).forEach(function(b){
+        (b.paragraphs || []).forEach(function(p){
+          (p.lines || []).forEach(function(l){
+            var words = l.words || [];
+            var text = "";
+            var confSum = 0, confN = 0;
+            var x0 = 0, y0 = 0, x1 = 0, y1 = 0, first = true;
+            words.forEach(function(wd){
+              var t = (wd.text || "").trim();
+              if(!t) return;
+              text = text ? text + " " + t : t;
+              if(typeof wd.confidence === "number"){ confSum += wd.confidence; confN++; }
+              var bb = wd.bbox || null;
+              if(bb){
+                if(first){ x0 = bb.x0; y0 = bb.y0; x1 = bb.x1; y1 = bb.y1; first = false; }
+                else{
+                  if(bb.x0 < x0) x0 = bb.x0;
+                  if(bb.y0 < y0) y0 = bb.y0;
+                  if(bb.x1 > x1) x1 = bb.x1;
+                  if(bb.y1 > y1) y1 = bb.y1;
+                }
+              }
+            });
+            if(text){
+              lines.push({ text: text, conf: confN ? Math.round(confSum / confN * 10) / 10 : 0,
+                bbox: { x0: x0, y0: y0, x1: x1, y1: y1 } });
+            }
+          });
+        });
+      });
+    }catch(e){}
+    return lines;
+  }
+  function __trOcrPost(imageId, lines, imgW, imgH, requestId){
+    try{
+      window.parent.postMessage({ type: "pijar-translate-ocr", requestId: requestId, imageId: imageId,
+        lines: lines, imgW: imgW, imgH: imgH }, window.location.origin);
+    }catch(e){}
+  }
+  function __trOcrRun(requestId, pending){
+    if(__trOcrBusy || !pending || pending.length === 0) return;
+    __trOcrBusy = true;
+    try{
+      window.parent.postMessage({ type: "pijar-translate-images", requestId: requestId,
+        images: pending.map(function(p){ return { id: p.id, kind: p.kind, alt: p.alt }; }) }, window.location.origin);
+    }catch(e){}
+    __trOcrLoadWorker().then(function(worker){
+      if(!worker){ __trOcrBusy = false; return; }
+      var chain = Promise.resolve();
+      pending.forEach(function(img){
+        chain = chain.then(function(){
+          var el = __trOcrById[img.id];
+          if(!el) return;
+          var key = __trOcrCacheKeyFor(img);
+          var prep = __trOcrSourceFor(el, img);
+          var work = null;
+          try{
+            work = worker.recognize(prep.src, {}, { text: true, blocks: true });
+          }catch(e){
+            try{ work = worker.recognize(el.toDataURL("image/png"), {}, { text: true, blocks: true }); }
+            catch(e2){ work = Promise.reject(e2); }
+          }
+          return Promise.race([
+            work,
+            new Promise(function(_, rej){ window.setTimeout(function(){ rej(new Error("ocr-image-timeout")); }, 15000); })
+          ]).then(function(res){
+            var lines = __trOcrLinesFromBlocks(res && res.data ? res.data.blocks : null);
+            /* Buang baris sampah (conf <50) bila masih ada baris
+               bagus (≥50) — di halaman nyata label diagram yang
+               terbaca sepotong ("Hap", conf 30) ikut jadi overlay
+               berisi terjemahan ngawur. Bila SEMUA baris jelek,
+               pertahankan semuanya (lebih baik dari tidak ada). */
+            var goodLines = lines.filter(function(l){ return (l.conf || 0) >= 50; });
+            if(goodLines.length > 0 && goodLines.length < lines.length) lines = goodLines;
+            var confSum = 0;
+            lines.forEach(function(l){ confSum += (l.conf || 0); });
+            var avg = lines.length ? confSum / lines.length : 0;
+            if((lines.length === 0 || avg < 60) && img.alt && img.alt.trim()){
+              lines = [{ text: img.alt.trim(), conf: 0, bbox: { x0: 0, y0: 0, x1: prep.w, y1: prep.h }, fallback: true }];
+            }
+            __trOcrCache[key] = { lines: lines, imgW: prep.w, imgH: prep.h };
+            __trOcrPost(img.id, lines, prep.w, prep.h, requestId);
+          }).catch(function(e){
+            __trOcrCache[key] = { lines: [], imgW: prep.w, imgH: prep.h };
+          });
+        });
+      });
+      return chain.then(function(){ __trOcrBusy = false; });
+    }).catch(function(e){ __trOcrBusy = false; });
+  }
+  function __trOcrKickoff(requestId){
+    try{
+      if(__trOcrFailed) return;
+      var images = __trCollectImages();
+      if(images.length === 0) return;
+      var pending = [];
+      images.forEach(function(img){
+        var key = __trOcrCacheKeyFor(img);
+        var hit = __trOcrCache[key];
+        if(hit){
+          __trOcrPost(img.id, hit.lines, hit.imgW, hit.imgH, requestId);
+        } else {
+          pending.push(img);
+        }
+      });
+      if(pending.length > 0) __trOcrRun(requestId, pending);
+    }catch(e){}
+  }
+  function __trOcrWrap(el){
+    try{
+      if(!el || !el.parentNode) return null;
+      if(el.__trOcrWrapper && el.__trOcrWrapper.parentNode) return el.__trOcrWrapper;
+      var doc = el.ownerDocument || document;
+      var cs = null;
+      try{ cs = (doc.defaultView || window).getComputedStyle(el); }catch(e){}
+      var wrap = doc.createElement("span");
+      wrap.setAttribute("data-tr-ocr-wrap", "1");
+      wrap.style.position = "relative";
+      wrap.style.display = (cs && cs.display === "block") ? "block" : "inline-block";
+      if(cs && cs.display === "block"){ try{ wrap.style.width = el.clientWidth + "px"; }catch(e){} }
+      try{ wrap.style.margin = cs ? cs.margin : ""; }catch(e){}
+      try{ wrap.style.verticalAlign = cs ? cs.verticalAlign : ""; }catch(e){}
+      try{ el.__trOcrMarginOrig = el.style.margin; el.style.margin = "0"; }catch(e){}
+      el.parentNode.insertBefore(wrap, el);
+      wrap.appendChild(el);
+      el.__trOcrWrapper = wrap;
+      return wrap;
+    }catch(e){ return null; }
+  }
+  function __trOcrClearOne(imageId){
+    try{
+      var rec = __trOcrOverlayById[imageId];
+      if(!rec) return;
+      (rec.divs || []).forEach(function(d){ try{ if(d.parentNode) d.parentNode.removeChild(d); }catch(e){} });
+      var el = rec.el, wrap = rec.wrap;
+      if(el && wrap && wrap.parentNode){
+        try{
+          wrap.parentNode.insertBefore(el, wrap);
+          wrap.parentNode.removeChild(wrap);
+        }catch(e){}
+        try{ el.style.margin = rec.marginOrig || ""; }catch(e){}
+        try{ el.__trOcrWrapper = null; }catch(e){}
+      }
+      delete __trOcrOverlayById[imageId];
+    }catch(e){}
+  }
+  function __trOcrClearOverlays(){
+    try{
+      for(var id in __trOcrOverlayById){
+        if(Object.prototype.hasOwnProperty.call(__trOcrOverlayById, id)) __trOcrClearOne(id);
+      }
+    }catch(e){}
+  }
+  function __trOcrApply(imageId, lines){
+    try{
+      if(typeof imageId !== "string" || !imageId) return;
+      __trOcrClearOne(imageId);
+      var el = __trOcrById[imageId];
+      if(!el || !lines || !lines.length) return;
+      var usable = [];
+      lines.forEach(function(l){
+        if(l && typeof l.translated === "string" && l.translated.trim() && l.bbox) usable.push(l);
+      });
+      if(usable.length === 0) return;
+      var wrap = __trOcrWrap(el);
+      if(!wrap) return;
+      var doc = el.ownerDocument || document;
+      var dispW = el.clientWidth || 0, dispH = el.clientHeight || 0;
+      if(!dispW || !dispH) return;
+      var divs = [];
+      var marginOrig = "";
+      try{ marginOrig = el.__trOcrMarginOrig || ""; }catch(e){}
+      usable.forEach(function(l){
+        var srcW = (typeof l.imgW === "number" && l.imgW) || 0;
+        var srcH = (typeof l.imgH === "number" && l.imgH) || 0;
+        if(!srcW || !srcH) return;
+        var sx = dispW / srcW, sy = dispH / srcH;
+        var bb = l.bbox;
+        var left = bb.x0 * sx, top = bb.y0 * sy;
+        var w = Math.max(8, (bb.x1 - bb.x0) * sx);
+        var h = Math.max(10, (bb.y1 - bb.y0) * sy);
+        var d = doc.createElement("div");
+        d.setAttribute("data-tr-ocr-line", "1");
+        d.className = "pijar-tr-ocr-line";
+        d.textContent = l.translated;
+        d.title = l.translated;
+        d.style.position = "absolute";
+        d.style.left = left + "px";
+        d.style.top = top + "px";
+        d.style.width = w + "px";
+        d.style.height = h + "px";
+        d.style.background = "#ffffff";
+        d.style.color = "#111111";
+        d.style.border = "1px solid rgba(0,0,0,0.25)";
+        d.style.boxSizing = "border-box";
+        d.style.overflow = "hidden";
+        d.style.whiteSpace = "nowrap";
+        d.style.textAlign = "center";
+        d.style.lineHeight = "1";
+        d.style.display = "flex";
+        d.style.alignItems = "center";
+        d.style.justifyContent = "center";
+        d.style.pointerEvents = "none";
+        d.style.zIndex = "9999";
+        d.style.padding = "0 1px";
+        var fs = Math.max(8, Math.floor(h * 0.72));
+        d.style.fontSize = fs + "px";
+        wrap.appendChild(d);
+        while(fs > 8 && d.scrollWidth > d.clientWidth){
+          fs -= 1;
+          d.style.fontSize = fs + "px";
+        }
+        divs.push(d);
+      });
+      if(divs.length > 0){
+        __trOcrOverlayById[imageId] = { el: el, wrap: wrap, divs: divs, marginOrig: marginOrig };
+      } else {
+        __trOcrClearOne(imageId);
+      }
+    }catch(e){}
+  }
+  function __trRestore(){
+    try{
+      for(var id in __trNodeById){
+        try{
+          if(!Object.prototype.hasOwnProperty.call(__trNodeById, id)) continue;
+          var node = __trNodeById[id];
+          if(!node) continue;
+          var orig = null;
+          try{ orig = __trOriginal.get(node); }catch(e){}
+          if(typeof orig === "string" && node.nodeValue !== orig) node.nodeValue = orig;
+        }catch(e){}
+      }
+      /* Atribut kembali ke nilai asli. */
+      for(var aid in __trAttrOrig){
+        try{
+          if(!Object.prototype.hasOwnProperty.call(__trAttrOrig, aid)) continue;
+          var ai = __trAttrOrig[aid];
+          if(ai && ai.el && typeof ai.orig === "string"){
+            try{ if(ai.el.getAttribute(ai.attr) !== ai.orig) ai.el.setAttribute(ai.attr, ai.orig); }catch(e){}
+          }
+        }catch(e){}
+      }
+      /* Overlay OCR (§12b) ikut dihapus + wrapper dilepas. */
+      try{ __trOcrClearOverlays(); }catch(e){}
+      __trTranslatedById = {};
+      __trByOriginal = {};
+      __trAttrById = {};
+      __trAttrOrig = {};
+      __trEnabled = false;
+      __trSendState();
+    }catch(e){}
+  }
+  /* Re-apply + antrean teks baru (P0): jalan di SEMUA dokumen
+     (dokumen ini, shadow root, iframe same-origin). Node baru yang
+     teksnya belum dikenal TIDAK lagi dibiarkan Inggris — dikumpulkan
+     ke antrean lalu dikirim sebagai collect susulan (more:true) agar
+     parent fetch batch tambahan; __trTotal diperbarui saat node baru
+     diterjemahkan (lewat __trApply -> __trCountKnown). */
+  function __trReapply(){
+    try{
+      if(!__trEnabled) return;
+      var fresh = [];
+      var now = Date.now();
+      function visitDoc(doc, prefix){
+        try{
+          if(!doc) return;
+          var root = doc.body || doc.documentElement;
+          if(root && doc.createTreeWalker){
+            __trWalkDeep(root, prefix, function(node, pfx){
+              try{
+                var val = node.nodeValue || "";
+                if(val.trim() && !__trSkip(node)){
+                  var orig = null;
+                  try{ orig = __trOriginal.get(node); }catch(e){}
+                  if(orig !== null && typeof orig === "string"){
+                    var id = "";
+                    try{ id = __trIdByNode.get(node) || ""; }catch(e){}
+                    var tr = id ? __trTranslatedById[id] : null;
+                    if(typeof tr === "string"){
+                      var next = __trWrap(orig, tr);
+                      if(val !== next) node.nodeValue = next;
+                    }
+                  } else {
+                    var known = __trByOriginal[val.trim()];
+                    if(typeof known === "string"){
+                      var nid = __trNodeId(node, pfx);
+                      if(nid){
+                        try{ __trOriginal.set(node, val); }catch(e){}
+                        __trTranslatedById[nid] = known;
+                        var next2 = __trWrap(val, known);
+                        if(val !== next2) node.nodeValue = next2;
+                      }
+                    } else if(__trVisible(node)){
+                      /* Teks baru yang belum pernah diterjemahkan:
+                         antrekan untuk collect susulan (maks 1 kirim
+                         per teks per 10 dtk supaya tidak membanjiri). */
+                      var key = val.trim();
+                      var lastSent = __trMoreSent[key] || 0;
+                      if(now - lastSent > 10000){
+                        __trMoreSent[key] = now;
+                        var fid = __trNodeId(node, pfx);
+                        if(fid) fresh.push({ id: fid, text: key });
+                      }
+                    }
+                  }
+                }
+              }catch(e){}
+            });
+          }
+          try{
+            var frames = doc.querySelectorAll ? doc.querySelectorAll("iframe") : [];
+            for(var fi = 0; fi < frames.length; fi++){
+              try{
+                var cdoc = frames[fi].contentDocument;
+                if(cdoc){ __trObserveDoc(cdoc); visitDoc(cdoc, prefix + "." + fi); }
+              }catch(e){}
+            }
+          }catch(e){}
+        }catch(e){}
+      }
+      visitDoc(document, "0");
+      if(fresh.length > 0){
+        __trTotal = __trCountKnown();
+        try{ window.parent.postMessage({ type: "pijar-translate-collect", requestId: __trLastRequestId, items: fresh, total: __trTotal, done: __trTotal, more: true }, window.location.origin); }catch(e){}
+      }
+    }catch(e){}
+  }
+  function __trObsSchedule(){
+    try{
+      if(!__trEnabled) return;
+      if(__trObsTimer) window.clearTimeout(__trObsTimer);
+      __trObsTimer = window.setTimeout(function(){
+        try{
+          __trReapply();
+          __trSendState();
+        }catch(e){}
+      }, 300);
+    }catch(e){}
+  }
+  function __trOnMessage(e){
+    try{
+      if(!e || e.origin !== window.location.origin) return;
+      if(!e.data || e.data.type !== "pijar-translate") return;
+      var action = e.data.action;
+      if(action === "collect"){
+        if(typeof e.data.requestId === "number") __trLastRequestId = e.data.requestId;
+        var items = __trCollect();
+        __trTotal = items.length;
+        var CHUNK = 100;
+        if(items.length === 0){
+          try{ window.parent.postMessage({ type: "pijar-translate-collect", requestId: e.data.requestId, items: [], total: 0, done: 0 }, window.location.origin); }catch(err){}
+        } else {
+          for(var s = 0; s < items.length; s += CHUNK){
+            try{ window.parent.postMessage({ type: "pijar-translate-collect", requestId: e.data.requestId, items: items.slice(s, s + CHUNK), total: items.length, done: Math.min(s + CHUNK, items.length) }, window.location.origin); }catch(err){}
+          }
+        }
+        /* OCR (§12b): gambar terlihat di-OCR async (lazy-load worker);
+           hasilnya dikirim sebagai pijar-translate-ocr per gambar. */
+        try{ __trOcrKickoff(e.data.requestId); }catch(err){}
+      } else if(action === "apply"){
+        __trApply(e.data.items);
+      } else if(action === "apply-ocr"){
+        /* Terjemahan per baris OCR -> overlay. Bila id gambar bukan
+           milik dokumen ini, teruskan ke bawah (shim pemilik gambar). */
+        try{
+          if(e.data.imageId && __trOcrById[e.data.imageId]){
+            __trOcrApply(e.data.imageId, e.data.lines);
+          } else {
+            var frs = document.querySelectorAll ? document.querySelectorAll("iframe") : [];
+            for(var fi2 = 0; fi2 < frs.length; fi2++){
+              try{ frs[fi2].contentWindow.postMessage(e.data, window.location.origin); }catch(err2){}
+            }
+          }
+        }catch(err){}
+      } else if(action === "restore"){
+        __trRestore();
+      }
+    }catch(e){}
+  }
+  /* Forwarder iframe bersarang (P1): shim di dokumen ini adalah
+     "parent" bagi <iframe> di dalamnya. Bila sebuah pesan
+     pijar-selection / pijar-translate-collect / pijar-translate-state
+     datang dari contentWindow salah satu <iframe> dokumen ini,
+     teruskan ke window.parent (origin check yang sama) supaya pesan
+     dari iframe terdalam sampai ke aplikasi. Pesan dari parent
+     sendiri (e.source === window.parent) TIDAK diteruskan. */
+  function __trForward(e){
+    try{
+      if(!e || e.origin !== window.location.origin) return;
+      if(!e.data || typeof e.data.type !== "string") return;
+      var t = e.data.type;
+      if(t !== "pijar-selection" && t !== "pijar-translate-collect" && t !== "pijar-translate-state" && t !== "pijar-translate-images" && t !== "pijar-translate-ocr") return;
+      var frames = document.querySelectorAll ? document.querySelectorAll("iframe") : [];
+      for(var i = 0; i < frames.length; i++){
+        try{
+          if(frames[i].contentWindow && frames[i].contentWindow === e.source){
+            window.parent.postMessage(e.data, window.location.origin);
+            return;
+          }
+        }catch(err){}
+      }
+    }catch(e){}
+  }
+  try{
+    if(typeof __addInternal === "function"){
+      __addInternal(window, "message", __trOnMessage);
+      __addInternal(window, "message", __trForward);
+    }
+  }catch(e){}
+  try{
+    if(window.MutationObserver){
+      var __trObs = new MutationObserver(function(records){
+        try{ __trObsSchedule(); }catch(e){}
+      });
+      __trObs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
     }
   }catch(e){}
 }catch(e){}
