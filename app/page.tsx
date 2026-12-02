@@ -1,6 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   IDLE_WARM_DELAY_MS,
   IDLE_WARM_STAGGER_MS,
@@ -347,6 +354,11 @@ function sameTarget(a: Target, b: Target): boolean {
   return a.kind === b.kind && a.host === b.host && samePath(a.path, b.path);
 }
 
+/** Kunci stabil sebuah target — dipakai indikator/dedupe navigasi in-flight. */
+function navTargetKey(t: Target): string {
+  return `${t.kind}:${t.host}:${t.path}`;
+}
+
 /** Parse an iframe's current relay location into a tab target. The iframe
  *  is same-origin, so the parent can read contentWindow.location directly.
  *  `__pijar_desktop` is stripped: it is an internal param, not part of the
@@ -658,6 +670,33 @@ export default function Page() {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
+  /** GOOGLE SELECTION-SEARCH (Des 2026, lihat video referensi user):
+   *  gelembung kecil di dekat teks yang diseleksi di dalam iframe
+   *  ("G Cari di Google" + "Salin") dan bottom sheet hasil pencarian
+   *  Google (tab bawaan Google, keadaan peek, tutup penuh via X).
+   *  Sumber seleksi: shim postMessage `pijar-selection` (jalur utama)
+   *  + poll fallback 300 ms yang membaca getSelection() iframe aktif
+   *  langsung (same-origin). Bubble HANYA tampil bila sheet tertutup;
+   *  menutup sheet memunculkan lagi bubble bila seleksi masih ada
+   *  (poll yang mengembalikannya). */
+  type SelRect = {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    width: number;
+    height: number;
+  };
+  type SelBubble = { text: string; x: number; y: number };
+  type GSheet = { query: string; state: "open" | "peek" };
+  const [selBubble, setSelBubble] = useState<SelBubble | null>(null);
+  const selBubbleRef = useRef<SelBubble | null>(null);
+  const [gsheet, setGsheet] = useState<GSheet | null>(null);
+  const gsheetRef = useRef<GSheet | null>(null);
+  const [gsheetKey, setGsheetKey] = useState(0);
+  const [gsheetBlocked, setGsheetBlocked] = useState(false);
+  const gsheetFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const gsheetLoadedRef = useRef(false);
   /** P1-5: navigasi terakhir yang dipicu user per tab (address bar / Home).
    * `from` adalah lokasi dokumen yang SEDANG tampil di iframe saat navigasi
    * diminta (ditangkap dari contentWindow, bukan dari tab tercatat — lihat
@@ -682,6 +721,33 @@ export default function Page() {
   const [addrDraft, setAddrDraft] = useState(`${REAL_HOST}${LOGIN_PATH}`);
   const addrFocused = useRef(false);
   const addrInputRef = useRef<HTMLInputElement | null>(null);
+  /** FIX-ADDRBAR-229 (2 Des 2026): navigasi address bar yang sedang
+   *  berjalan (target + tab + waktu mulai) — dipakai pill untuk
+   *  menampilkan indikator loading dan oleh navigateActive untuk
+   *  mendedupe submit ulang ke target yang sama. Dibersihkan saat
+   *  navigasi commit (applyReported) atau setelah
+   *  PENDING_NAV_IN_FLIGHT_MS (effect di bawah). */
+  const [navInFlight, setNavInFlight] = useState<{
+    tabId: string;
+    key: string;
+    at: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!navInFlight) return;
+    const t = window.setTimeout(() => {
+      setNavInFlight((prev) =>
+        prev && prev.at === navInFlight.at ? null : prev,
+      );
+    }, PENDING_NAV_IN_FLIGHT_MS);
+    return () => window.clearTimeout(t);
+  }, [navInFlight]);
+  /** FIX-ADDRBAR-229 (temuan sekunder repro): draft yang sedang diketik
+   *  user tidak boleh tertimpa sinkronisasi pill dari redirect tab
+   *  background — ref ini true sejak onChange menulis nilai yang berbeda
+   *  dari alamat tab aktif, dan direset saat draft di-submit (navigateActive),
+   *  di-blur, atau saat pindah tab (effect sinkronisasi di bawah). */
+  const addrDraftUserEditedRef = useRef(false);
+  const addrSyncTabIdRef = useRef<string | null>(null);
   const iframeRefs = useRef<Record<string, HTMLIFrameElement | null>>({});
   /** Mode desktop yang dicap ke URL iframe (lihat iframeSrc): hanya
    * diperbarui saat navigasi / reload / tab baru — TIDAK saat toggle,
@@ -917,9 +983,14 @@ export default function Page() {
    *  (and no re-render) when the tab already matches the report. */
   const applyReported = useCallback((id: string, reported: Target) => {
     const pending = pendingNavRef.current[id];
+    // FIX-ADDRBAR-229: navigasi commit (target / lokasi ketiga / guard
+    // kedaluwarsa) = indikator loading di pill boleh padam.
+    const clearFlight = () =>
+      setNavInFlight((prev) => (prev && prev.tabId === id ? null : prev));
     if (pending) {
       if (sameTarget(pending, reported)) {
         delete pendingNavRef.current[id];
+        clearFlight();
       } else if (pending.from && sameTarget(pending.from, reported)) {
         // Dokumen lama masih hidup: navigasi yang diminta belum commit sama
         // sekali — jangan revert tab.
@@ -937,10 +1008,12 @@ export default function Page() {
         // Dokumen yang hidup saat ini ada di lokasi ketiga: navigasi sudah
         // commit ke tempat lain (redirect upstream) — bukan dokumen basi.
         delete pendingNavRef.current[id];
+        clearFlight();
       } else if (Date.now() - pending.at < PENDING_NAV_GUARD_MS) {
         return false; // `from` tidak tertangkap — jendela guard jadi backstop.
       } else {
         delete pendingNavRef.current[id];
+        clearFlight();
       }
     }
     const cur = tabsRef.current.find((t) => t.id === id);
@@ -1146,6 +1219,197 @@ export default function Page() {
     toastTimer.current = window.setTimeout(() => setToast(null), 1800);
   }, []);
 
+  // GOOGLE SELECTION-SEARCH — helpers. placeSelBubble memetakan rect
+  // seleksi (koordinat viewport iframe) ke koordinat viewport parent:
+  // iframe.getBoundingClientRect() sudah mencakup transform scale mode
+  // desktop, dan scale = lebar-terender / innerWidth iframe; di mode
+  // mobile scale = 1. Gelembung diclamp supaya tidak keluar layar HP
+  // (tengah-bawah seleksi; bila tidak muat di bawah, pindah ke atas).
+  const hideSelBubble = useCallback(() => {
+    if (selBubbleRef.current) {
+      selBubbleRef.current = null;
+      setSelBubble(null);
+    }
+  }, []);
+  const placeSelBubble = useCallback(
+    (text: string, rect: SelRect | null, frame: HTMLIFrameElement | null) => {
+      if (!frame || gsheetRef.current) return;
+      const clean = text.replace(/\s+/g, " ").trim().slice(0, 500);
+      if (!clean) return;
+      const fr = frame.getBoundingClientRect();
+      const iw = frame.contentWindow?.innerWidth || 0;
+      const scale = iw > 0 ? fr.width / iw : 1;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const HALF_W = 130; // setengah lebar gelembung (~260px)
+      const H = 46;
+      let cx: number;
+      let y: number;
+      if (rect) {
+        cx = fr.left + (rect.left + rect.width / 2) * scale;
+        const below = fr.top + rect.bottom * scale + 10;
+        y =
+          below + H <= vh - 8
+            ? below
+            : fr.top + rect.top * scale - H - 8;
+      } else {
+        cx = fr.left + fr.width / 2;
+        y = fr.top + 120;
+      }
+      cx = Math.max(HALF_W + 8, Math.min(vw - HALF_W - 8, cx));
+      if (y < 8) y = 8;
+      const next = { text: clean, x: Math.round(cx), y: Math.round(y) };
+      const prev = selBubbleRef.current;
+      if (prev && prev.text === next.text && prev.x === next.x && prev.y === next.y)
+        return;
+      selBubbleRef.current = next;
+      setSelBubble(next);
+    },
+    [],
+  );
+  const openGsheet = useCallback(
+    (query: string) => {
+      const q = query.replace(/\s+/g, " ").trim().slice(0, 500);
+      if (!q) return;
+      hideSelBubble();
+      gsheetLoadedRef.current = false;
+      setGsheetBlocked(false);
+      setGsheetKey((k) => k + 1);
+      setGsheet({ query: q, state: "open" });
+    },
+    [hideSelBubble],
+  );
+  const copySelection = useCallback(async () => {
+    const text = selBubbleRef.current?.text ?? "";
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Fallback lama (dipakai copyAddress juga) — jangan sentuh jalur
+      // force-copy shim; ini hanya menyalin teks yang sudah terseleksi.
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+      } catch {
+        // Gagal diam-diam: toast di bawah tetap memberi umpan balik.
+      }
+      document.body.removeChild(ta);
+    }
+    showToast("Disalin");
+  }, [showToast]);
+  // Hasil pencarian sebagai TAB BIASA di dalam web (tombol ↗ di sheet
+  // dan tombol di pesan blokir): memakai searchTarget yang sudah ada
+  // (plain words -> Google via relay), jadi konsisten dengan address bar.
+  const openSearchInNewTab = useCallback(
+    (query: string) => {
+      const target = searchTarget(query);
+      const tab = newTab(target.path, target.kind, target.host, desktopMode);
+      setTabs((prev) => [...prev, tab]);
+      setActiveId(tab.id);
+      setGsheet(null);
+    },
+    [desktopMode],
+  );
+  // Sheet iframe: Google lewat relay kadang menjawab /sorry/ (bot-check
+  // IP datacenter) — deteksi dari location iframe saat load; bila tidak
+  // bisa dibaca (cross-origin) anggap termuat normal.
+  const onGsheetLoad = useCallback(() => {
+    gsheetLoadedRef.current = true;
+    try {
+      const loc = gsheetFrameRef.current?.contentWindow?.location;
+      if (loc && loc.pathname.includes("/sorry")) setGsheetBlocked(true);
+      else setGsheetBlocked(false);
+    } catch {
+      setGsheetBlocked(false);
+    }
+  }, []);
+
+  // GOOGLE SELECTION-SEARCH — lifecycle effects.
+  useEffect(() => {
+    gsheetRef.current = gsheet;
+  }, [gsheet]);
+  // Pindah tab: seleksi milik tab lama — sembunyikan gelembung. Sheet
+  // tetap terbuka (kueri masih berlaku) sampai user menutupnya.
+  useEffect(() => {
+    hideSelBubble();
+  }, [activeId, hideSelBubble]);
+  // Ketuk di luar gelembung (area parent) membatalkannya. Ketukan di
+  // dalam iframe tidak sampai ke sini — shim yang melaporkan seleksi
+  // batal lewat pesan text kosong.
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.closest("[data-gsel]")) return;
+      hideSelBubble();
+    };
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
+  }, [hideSelBubble]);
+  // Fallback poll: baca seleksi iframe aktif langsung (same-origin).
+  // Hanya MENGATUR bubble, tidak pernah menghapus — penghapusan adalah
+  // wewenang pesan shim (text kosong) supaya tidak berkedip saat
+  // seleksi sedang diubah.
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      if (gsheetRef.current) return;
+      const frame = iframeRefs.current[activeIdRef.current];
+      if (!frame) return;
+      try {
+        const sel = frame.contentWindow?.getSelection?.();
+        if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+        const text = sel.toString().replace(/\s+/g, " ").trim();
+        if (!text) return;
+        const r = sel.getRangeAt(0).getBoundingClientRect();
+        placeSelBubble(
+          text,
+          {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            width: r.width,
+            height: r.height,
+          },
+          frame,
+        );
+      } catch {
+        // Cross-origin / sedang unload — diam.
+      }
+    }, 300);
+    return () => window.clearInterval(t);
+  }, [placeSelBubble]);
+  // Sheet yang 15 detik belum termuat = gagal: tampilkan pesan ramah +
+  // Coba lagi / Buka di tab baru (bukan spinner tanpa ujung).
+  useEffect(() => {
+    if (!gsheet || gsheet.state !== "open") return;
+    const t = window.setTimeout(() => {
+      if (!gsheetLoadedRef.current) setGsheetBlocked(true);
+    }, 15000);
+    return () => window.clearTimeout(t);
+  }, [gsheet, gsheetKey]);
+  // Deteksi /sorry/ juga lewat poll 500 ms: redirect JS Google kadang
+  // tidak memicu onLoad yang terbaca tepat waktu, dan navigasi
+  // history.replaceState di dalam halaman Google tidak memicu load
+  // sama sekali. Poll berhenti begitu blocked tampil.
+  useEffect(() => {
+    if (!gsheet || gsheet.state !== "open" || gsheetBlocked) return;
+    const t = window.setInterval(() => {
+      try {
+        const loc = gsheetFrameRef.current?.contentWindow?.location;
+        if (loc && loc.pathname.includes("/sorry")) {
+          gsheetLoadedRef.current = true;
+          setGsheetBlocked(true);
+        }
+      } catch {
+        // Cross-origin / sedang unload — diam.
+      }
+    }, 500);
+    return () => window.clearInterval(t);
+  }, [gsheet, gsheetBlocked]);
+
   // Model scale mode desktop — sama seperti "Situs desktop" Chrome di HP:
   // iframe di-layout selebar 1280px dan setinggi AREA TERLIHAT / scale, lalu
   // diperkecil dengan transform agar pas satu lebar layar. Dokumen di dalam
@@ -1230,8 +1494,21 @@ export default function Page() {
   }, []);
 
   // Keep the address pill in sync with the active tab (unless the user is typing).
+  // FIX-ADDRBAR-229 (temuan sekunder repro): pindah tab SELALU sinkron
+  // (draft milik tab lama tidak berlaku di tab baru); di tab yang sama,
+  // draft yang sedang diketik user (addrDraftUserEditedRef) tidak boleh
+  // tertimpa redirect background — pill baru ditulis setelah draft
+  // di-submit / di-blur / tab berpindah.
   useEffect(() => {
-    if (!addrFocused.current) {
+    if (activeTab.id !== addrSyncTabIdRef.current) {
+      addrSyncTabIdRef.current = activeTab.id;
+      addrDraftUserEditedRef.current = false;
+      if (!addrFocused.current) {
+        setAddrDraft(displayAddress(activeTab));
+      }
+      return;
+    }
+    if (!addrFocused.current && !addrDraftUserEditedRef.current) {
       setAddrDraft(displayAddress(activeTab));
     }
   }, [activeTab]);
@@ -1309,7 +1586,39 @@ export default function Page() {
         }
       }
       if (!senderId || !senderFrame) return;
+      if (data.type === "pijar-selection") {
+        // GOOGLE SELECTION-SEARCH: laporan seleksi dari shim. Pengirim
+        // sudah terverifikasi di atas (event.source == iframe yang
+        // dikenal, origin sama). Hanya seleksi di TAB AKTIF yang
+        // menampilkan gelembung — tab background tidak boleh memunculkan
+        // bubble di atas tab lain. text kosong = seleksi dibatalkan.
+        // Tidak ada pengecekan lokasi live seperti pijar-nav: teks
+        // seleksi bukan klaim navigasi, worst case halaman relay
+        // menampilkan gelembung — tidak berbahaya.
+        if (senderId !== activeIdRef.current) return;
+        const d = data as { text?: unknown; rect?: unknown };
+        const text = typeof d.text === "string" ? d.text.trim() : "";
+        if (!text) {
+          hideSelBubble();
+          return;
+        }
+        const r = d.rect as SelRect | null;
+        const okRect =
+          r &&
+          typeof r.left === "number" &&
+          typeof r.top === "number" &&
+          typeof r.right === "number" &&
+          typeof r.bottom === "number" &&
+          typeof r.width === "number" &&
+          typeof r.height === "number"
+            ? r
+            : null;
+        placeSelBubble(text, okRect, senderFrame);
+        return;
+      }
       if (data.type === "pijar-nav" && typeof data.path === "string") {
+        // Navigasi membatalkan seleksi — sembunyikan gelembung.
+        hideSelBubble();
         const rawPath = data.path;
         // Normalisasi dulu: satu bentuk {kind, host, path} untuk guard + update.
         let reported: Target;
@@ -1385,7 +1694,7 @@ export default function Page() {
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [applyReported, desktopMode, readLiveTarget]);
+  }, [applyReported, desktopMode, readLiveTarget, hideSelBubble, placeSelBubble]);
 
   // Known issue (FIX-FAKE-ALL-DETECT-REPORT.md §11): tab.path basi ~3 dtk
   // setelah klik link di dalam iframe bila halamannya MPA (mis. Wikipedia)
@@ -1719,6 +2028,18 @@ export default function Page() {
         stageTimerRef.current = null;
       }
       const target = resolveAddress(raw);
+      // FIX-ADDRBAR-229: dedupe — bila navigasi ke target yang SAMA masih
+      // in-flight (pendingNav segar, < PENDING_NAV_IN_FLIGHT_MS), abaikan
+      // submit ulang supaya Go/Enter berulang tidak menaikkan reloadKey
+      // lagi dan me-restart first-fetch relay yang lambat dari nol.
+      for (const p of Object.values(pendingNavRef.current)) {
+        if (
+          sameTarget(p, target) &&
+          Date.now() - p.at < PENDING_NAV_IN_FLIGHT_MS
+        ) {
+          return;
+        }
+      }
       // Navigasi baru = dokumen baru: cap mode saat ini ke URL-nya.
       // (INSTANT-MOBILE desktopStampRef; diletakkan di sini — tepat
       // setelah resolve, sebelum blok capture `from` di bawah — supaya
@@ -1745,6 +2066,10 @@ export default function Page() {
         // `from: null` — tab staged tidak punya dokumen sebelumnya, jadi
         // jendela PENDING_NAV_GUARD_MS menjadi backstop.
         pendingNavRef.current[staged.id] = { ...target, at: Date.now(), from: null };
+        // FIX-ADDRBAR-229: tandai navigasi berjalan (indikator pill) dan
+        // draft resmi di-submit — bukan lagi ketikan yang belum terkirim.
+        setNavInFlight({ tabId: staged.id, key: navTargetKey(target), at: Date.now() });
+        addrDraftUserEditedRef.current = false;
         setTabs((prev) => {
           const prevActive = prev.find((t) => t.id === activeIdRef.current);
           let next = prev.map((t) =>
@@ -1795,6 +2120,10 @@ export default function Page() {
         // Cross-origin / sedang unload — from null, jendela guard jadi backstop.
       }
       pendingNavRef.current[activeId] = { ...target, at: Date.now(), from };
+      // FIX-ADDRBAR-229: tandai navigasi berjalan (indikator pill) dan
+      // draft resmi di-submit — bukan lagi ketikan yang belum terkirim.
+      setNavInFlight({ tabId: activeId, key: navTargetKey(target), at: Date.now() });
+      addrDraftUserEditedRef.current = false;
       // B2.2: submit eksplisit dari address bar SELALU navigasi/reload ke
       // target meski src identik — naikkan reloadKey bila src baru sama
       // dengan src saat ini, supaya iframe me-remount (key berubah).
@@ -1856,6 +2185,28 @@ export default function Page() {
       );
     },
     [activeId, desktopMode],
+  );
+
+  /** FIX-ADDRBAR-229 (2 Des 2026): submit address bar lewat <form>.
+   *  Satu-satunya pemicu navigasi dulu adalah onKeyDown `e.key === "Enter"`;
+   *  tombol Go keyboard virtual Android (IME) bisa tiba sebagai keydown
+   *  `key "Unidentified"` + keyCode 229 — handler diam total, layar tetap
+   *  di Pijar (terbukti repro Playwright Pixel 5). Submit form adalah
+   *  jalur IME yang andal: browser memicu onSubmit apa pun key/keyCode
+   *  yang dikirim keyboard. Nilai dibaca dari DOM (addrInputRef), BUKAN
+   *  state addrDraft — selama komposisi IME nilai DOM bisa mendahului
+   *  state, dan blur/keyboard-tutup sebagai event terpisah bisa me-reset
+   *  draft sebelum handler jalan. Blur dilakukan SETELAH nilai dibaca ke
+   *  variabel lokal, supaya onBlur tidak memengaruhi navigasi. */
+  const submitAddress = useCallback(
+    (e: FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      const domValue = addrInputRef.current?.value ?? "";
+      const value = domValue.trim() ? domValue : addrDraft;
+      addrInputRef.current?.blur();
+      navigateActive(value, { forceReload: true });
+    },
+    [addrDraft, navigateActive],
   );
 
   const reloadActive = useCallback(() => {
@@ -2169,7 +2520,10 @@ export default function Page() {
           </span>
         </button>
 
-        <div className="addr-pill">
+        {/* FIX-ADDRBAR-229: address bar adalah <form> — tombol Go keyboard
+            virtual Android memicu onSubmit apa pun key/keyCode-nya, tidak
+            lagi bergantung pada keydown Enter (lihat submitAddress). */}
+        <form className="addr-pill" onSubmit={submitAddress}>
           <span className="addr-lock" aria-hidden="true">
             <IconLock />
           </span>
@@ -2181,33 +2535,69 @@ export default function Page() {
             placeholder="Cari atau ketik alamat web"
             spellCheck={false}
             autoComplete="off"
+            autoCapitalize="off"
+            autoCorrect="off"
+            inputMode="url"
+            enterKeyHint="go"
             ref={addrInputRef}
             onFocus={(e) => {
               addrFocused.current = true;
               e.target.select();
             }}
-            onBlur={() => {
+            onBlur={(e) => {
               addrFocused.current = false;
+              // FIX-ADDRBAR-229: fokus pindah ke tombol Go di pill yang
+              // sama (Tab / ketuk) BUKAN ditinggalkan — jangan reset draft
+              // sebelum submit sempat membacanya (klik tombol mem-blur
+              // input; tanpa guard ini draft sudah kembali ke alamat tab
+              // lama saat onSubmit jalan).
+              const rt = e.relatedTarget as HTMLElement | null;
+              if (rt && rt.closest("form.addr-pill")) return;
+              addrDraftUserEditedRef.current = false;
               setAddrDraft(displayAddress(activeTab));
             }}
             onChange={(e) => {
               setAddrDraft(e.target.value);
+              // Draft ketikan user — jangan biarkan sinkronisasi pill
+              // menimpanya saat redirect tab background (lihat effect di atas).
+              addrDraftUserEditedRef.current =
+                e.target.value !== displayAddress(activeTab);
               // Instant prefetch: stage the typed target in a hidden tab
               // (debounced inside scheduleStage).
               scheduleStage(e.target.value);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                (e.target as HTMLInputElement).blur();
-                // B2.2: submit eksplisit — selalu navigasi/reload meski
-                // src target identik dengan src saat ini.
-                navigateActive(addrDraft, { forceReload: true });
-              }
+              // Enter TIDAK lagi ditangani di sini — submit form sudah
+              // memicunya (dan menangani Enter 2x = navigateActive ganda
+              // + reloadKey naik 2x). Sisakan Escape.
               if (e.key === "Escape") {
                 (e.target as HTMLInputElement).blur();
               }
             }}
           />
+          {navInFlight &&
+            navInFlight.tabId === activeId &&
+            Date.now() - navInFlight.at < PENDING_NAV_IN_FLIGHT_MS && (
+              <span
+                className="addr-loading"
+                data-testid="addr-loading"
+                aria-label="Memuat halaman"
+                title="Memuat halaman…"
+              />
+            )}
+          <button
+            className="addr-go"
+            type="submit"
+            aria-label="Buka alamat"
+            title="Buka alamat"
+            // FIX-ADDRBAR-229: mousedown pada tombol tidak boleh mem-blur
+            // input (blur me-reset draft ke alamat tab lama sebelum submit
+            // sempat membaca nilai DOM) — fokus tetap di input, klik tetap
+            // memicu submit form.
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            Go
+          </button>
           {desktopMode && <span className="desktop-badge">DESKTOP</span>}
           {isOutsideWeb && (
             <span
@@ -2248,7 +2638,7 @@ export default function Page() {
               DIKEMBALIKAN KE WEB
             </span>
           )}
-        </div>
+        </form>
 
         <button
           className="icon-btn"
@@ -2602,6 +2992,174 @@ export default function Page() {
               membukanya di sini.
             </div>
           </div>
+        </div>
+      )}
+
+      {/* GOOGLE SELECTION-SEARCH — gelembung di dekat seleksi (seperti
+          long-press di Chrome asli, lihat video referensi): "G Cari di
+          Google" membuka bottom sheet, "Salin" menyalin teks terseleksi.
+          Diposisikan fixed dari placeSelBubble (sudah di-clamp). */}
+      {selBubble && !gsheet && (
+        <div
+          className="gsel-bubble"
+          data-gsel
+          data-testid="gsel-bubble"
+          role="dialog"
+          aria-label="Cari teks yang dipilih"
+          style={{ left: selBubble.x, top: selBubble.y }}
+        >
+          <button
+            type="button"
+            className="gsel-btn gsel-btn-google"
+            data-testid="gsel-google"
+            onClick={() => openGsheet(selBubble.text)}
+          >
+            <span className="gsel-g" aria-hidden="true">
+              G
+            </span>
+            Cari di Google
+          </button>
+          <span className="gsel-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className="gsel-btn"
+            data-testid="gsel-copy"
+            onClick={copySelection}
+          >
+            Salin
+          </button>
+        </div>
+      )}
+
+      {/* GOOGLE SELECTION-SEARCH — bottom sheet hasil pencarian Google
+          lewat relay (tab Semua/Gambar/Video/dll. adalah tab bawaan
+          halaman Google sendiri, bukan buatan kita). Keadaan peek seperti
+          di video ("Ketuk untuk melihat hasil penelusuran"); ketuk bilah
+          peek membuka lagi; X menutup penuh. Iframe sheet TIDAK
+          didaftarkan di iframeRefs — pesannya (pijar-nav, pijar-selection)
+          diabaikan parent, dan klik hasil di dalam sheet fallback
+          same-frame (tetap di dalam sheet). */}
+      {gsheet && (
+        <div
+          className={`gsheet${gsheet.state === "peek" ? " gsheet-peek" : ""}`}
+          data-gsel
+          data-testid="gsel-sheet"
+          role="dialog"
+          aria-label="Hasil penelusuran Google"
+        >
+          <span className="gsheet-grip" aria-hidden="true" />
+          <div
+            className="gsheet-bar"
+            onClick={
+              gsheet.state === "peek"
+                ? () =>
+                    setGsheet((g) => (g ? { ...g, state: "open" } : g))
+                : undefined
+            }
+          >
+            <span className="gsel-g gsel-g-lg" aria-hidden="true">
+              G
+            </span>
+            <span className="gsheet-query" title={gsheet.query}>
+              {gsheet.query}
+            </span>
+            {gsheet.state === "open" && (
+              <button
+                type="button"
+                className="gsheet-icon-btn"
+                data-testid="gsel-collapse"
+                aria-label="Ciutkan hasil penelusuran"
+                title="Ciutkan"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setGsheet((g) => (g ? { ...g, state: "peek" } : g));
+                }}
+              >
+                ⌄
+              </button>
+            )}
+            <button
+              type="button"
+              className="gsheet-icon-btn"
+              data-testid="gsel-open-tab"
+              aria-label="Buka hasil penelusuran di tab baru"
+              title="Buka di tab baru"
+              onClick={(e) => {
+                e.stopPropagation();
+                openSearchInNewTab(gsheet.query);
+              }}
+            >
+              ↗
+            </button>
+            <button
+              type="button"
+              className="gsheet-icon-btn"
+              data-testid="gsel-close"
+              aria-label="Tutup hasil penelusuran"
+              title="Tutup"
+              onClick={(e) => {
+                e.stopPropagation();
+                setGsheet(null);
+              }}
+            >
+              ×
+            </button>
+          </div>
+          {gsheet.state === "peek" ? (
+            <button
+              type="button"
+              className="gsheet-peek-hint"
+              data-testid="gsel-peek"
+              onClick={() =>
+                setGsheet((g) => (g ? { ...g, state: "open" } : g))
+              }
+            >
+              Ketuk untuk melihat hasil penelusuran
+            </button>
+          ) : (
+            <div className="gsheet-frame-wrap">
+              <iframe
+                key={gsheetKey}
+                ref={gsheetFrameRef}
+                src={`/web/${SEARCH_HOST}/search?q=${encodeURIComponent(gsheet.query)}&hl=id`}
+                title="Hasil penelusuran Google"
+                data-testid="gsel-frame"
+                onLoad={onGsheetLoad}
+              />
+              {gsheetBlocked && (
+                <div className="gsheet-blocked" data-testid="gsel-blocked">
+                  <div className="gsheet-blocked-title">
+                    Google meminta verifikasi
+                  </div>
+                  <p>
+                    Google memblokir penelusuran ini dari server (atau
+                    halaman gagal dimuat). Coba lagi, atau buka hasilnya
+                    sebagai tab biasa di dalam web.
+                  </p>
+                  <div className="gsheet-blocked-actions">
+                    <button
+                      type="button"
+                      data-testid="gsel-retry"
+                      onClick={() => {
+                        gsheetLoadedRef.current = false;
+                        setGsheetBlocked(false);
+                        setGsheetKey((k) => k + 1);
+                      }}
+                    >
+                      Coba lagi
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="gsel-open-tab-blocked"
+                      onClick={() => openSearchInNewTab(gsheet.query)}
+                    >
+                      Buka di tab baru
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

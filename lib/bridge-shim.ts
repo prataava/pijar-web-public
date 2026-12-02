@@ -203,6 +203,12 @@
  *    (/pijar-api/exam, /web/<host>) so they do not fall through to the
  *    proxy root, where middleware would send them to the portal. Portal
  *    pages have an empty base and are untouched.
+ * 11. Selection report (Google selection-search, Des 2026): on
+ *    selectionchange (debounced) the shim postMessages the selected
+ *    text + its viewport rect to the parent ({type:"pijar-selection"}),
+ *    so the parent can show a "Cari di Google" bubble next to the
+ *    selection; empty text = selection cleared. Input/textarea
+ *    selections use selectionStart/End. Never preventDefault.
  *
  * Plain JS, no build step. Kept defensive: it must never break the SPA's own
  * code, so every block is wrapped in try/catch where failure is survivable.
@@ -2088,6 +2094,71 @@ try{
       return __nativeFormSubmit.apply(this, arguments);
     };
   }
+}catch(e){}
+/* 8. Selection report (Google selection-search, Des 2026): laporkan
+   teks yang diseleksi user ke parent supaya parent bisa menampilkan
+   gelembung "Cari di Google" di dekat seleksi — seperti long-press di
+   Chrome asli. Laporan: {type:"pijar-selection", text, rect, vw, vh};
+   text kosong = seleksi dibatalkan (parent menyembunyikan gelembung).
+   rect dalam koordinat viewport iframe (parent menambahkan offset +
+   faktor scale iframe). Input/textarea: pakai selectionStart/End
+   (window.getSelection tidak mencakup seleksi di dalam input).
+   Didaftarkan lewat __addInternal supaya lolos dari blokir listener
+   shim sendiri; debounce 120 ms supaya drag-select tidak membanjiri
+   parent. Tidak pernah preventDefault — seleksi/copy tetap native. */
+try{
+  var __gselLast = "";
+  var __gselLastAt = 0;
+  var __gselTimer = 0;
+  function __gselReport(){
+    try{
+      var text = "";
+      var rect = null;
+      var ae = null;
+      try{ ae = document.activeElement; }catch(e){}
+      if(ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA") && typeof ae.selectionStart === "number" && typeof ae.selectionEnd === "number" && ae.selectionEnd > ae.selectionStart){
+        text = (ae.value || "").slice(ae.selectionStart, ae.selectionEnd);
+        var ar = ae.getBoundingClientRect();
+        rect = { left: ar.left, top: ar.top, right: ar.right, bottom: ar.bottom, width: ar.width, height: ar.height };
+      } else {
+        var sel = null;
+        try{ sel = window.getSelection ? window.getSelection() : null; }catch(e){}
+        if(sel && sel.rangeCount > 0 && !sel.isCollapsed){
+          text = sel.toString();
+          var rg = sel.getRangeAt(0);
+          var rr = rg.getBoundingClientRect();
+          if(rr) rect = { left: rr.left, top: rr.top, right: rr.right, bottom: rr.bottom, width: rr.width, height: rr.height };
+        }
+      }
+      /* PERINGATAN escape: file ini adalah template literal — backslash
+         HARUS digandakan (\\s), seperti pola lain di shim ini. /\s/ yang
+         ditulis polos menjadi /s/ setelah template di-cook, dan akan
+         menghapus semua huruf "s" dari teks seleksi. */
+      var t = (text || "").replace(/\\s+/g, " ").trim();
+      var now = Date.now();
+      if(!t){
+        if(__gselLast !== ""){ __gselLast = ""; window.parent.postMessage({ type: "pijar-selection", text: "", rect: null }, window.location.origin); }
+        return;
+      }
+      if(t.length > 500) t = t.slice(0, 500);
+      var key = t + "|" + (rect ? Math.round(rect.left) + "," + Math.round(rect.top) + "," + Math.round(rect.width) + "," + Math.round(rect.height) : "0");
+      if(key === __gselLast && now - __gselLastAt < 400) return;
+      __gselLast = key;
+      __gselLastAt = now;
+      window.parent.postMessage({ type: "pijar-selection", text: t, rect: rect, vw: window.innerWidth, vh: window.innerHeight }, window.location.origin);
+    }catch(e){}
+  }
+  function __gselSchedule(){
+    try{ if(__gselTimer) window.clearTimeout(__gselTimer); }catch(e){}
+    __gselTimer = window.setTimeout(__gselReport, 120);
+  }
+  try{
+    if(typeof __addInternal === "function"){
+      __addInternal(document, "selectionchange", __gselSchedule);
+      __addInternal(document, "mouseup", __gselSchedule);
+      __addInternal(document, "touchend", __gselSchedule);
+    }
+  }catch(e){}
 }catch(e){}
 /* Initial sync once loaded. */
 try{

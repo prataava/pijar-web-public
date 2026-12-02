@@ -228,6 +228,7 @@ body {
   gap: 6px;
   min-width: 0;
   height: 40px;
+  margin: 0;
   padding: 0 6px 0 12px;
   background: #1f2124;
   border: 1px solid #5f636866;
@@ -270,6 +271,37 @@ body {
   border-radius: 4px;
   padding: 2px 5px;
   white-space: nowrap;
+}
+/* FIX-ADDRBAR-229: tombol Go eksplisit di pill — jalur ketuk kedua bila
+   tombol Go keyboard virtual tidak memicu submit form; dan spinner
+   navigasi berjalan (navInFlight) supaya pengguna tahu halaman sedang
+   dimuat, bukan gagal. */
+.addr-go {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background: #8ab4f8;
+  color: #202124;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+}
+.addr-loading {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid #5f6368;
+  border-top-color: #8ab4f8;
+  animation: addr-spin 0.8s linear infinite;
+}
+@keyframes addr-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .content-scroll {
@@ -675,6 +707,228 @@ body {
   box-shadow: 0 4px 16px #00000088;
 }
 
+/* ---------- Google selection-search (Des 2026, video referensi user):
+   gelembung kecil di dekat seleksi + bottom sheet hasil Google. Sheet
+   putih seperti hasil Google asli; gelembung pil gelap seperti toolbar
+   seleksi Chrome. z-index 55: di atas toolbar (20) + panel (40), di
+   bawah toast (60). ---------- */
+.gsel-bubble {
+  position: fixed;
+  transform: translateX(-50%);
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100vw - 16px);
+  background: #2d2e30;
+  border: 1px solid #5f6368;
+  border-radius: 999px;
+  box-shadow: 0 8px 24px #000000aa;
+  padding: 4px 6px;
+  animation: gsel-pop 0.16s ease;
+}
+@keyframes gsel-pop {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+.gsel-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+  color: #e8eaed;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  padding: 6px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.gsel-btn:hover,
+.gsel-btn:focus-visible {
+  background: #3c4043;
+}
+.gsel-btn:active {
+  background: #5f6368;
+}
+.gsel-g {
+  color: #4285f4;
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1;
+}
+.gsel-g-lg {
+  font-size: 22px;
+  flex-shrink: 0;
+}
+.gsel-sep {
+  width: 1px;
+  height: 20px;
+  background: #5f6368;
+  flex-shrink: 0;
+}
+.gsheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: min(640px, 100%);
+  margin: 0 auto;
+  height: min(72dvh, 640px);
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  color: #202124;
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -8px 32px #00000080;
+  overflow: hidden;
+  animation: gsheet-up 0.22s ease;
+}
+@keyframes gsheet-up {
+  from {
+    transform: translateY(24px);
+    opacity: 0.6;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+.gsheet-peek {
+  height: auto;
+  cursor: pointer;
+}
+.gsheet-grip {
+  flex-shrink: 0;
+  width: 36px;
+  height: 4px;
+  margin: 8px auto 0;
+  border-radius: 999px;
+  background: #dadce0;
+}
+.gsheet-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 10px;
+  border-bottom: 1px solid #dadce0;
+}
+.gsheet-peek .gsheet-bar {
+  border-bottom: 0;
+  padding-bottom: 2px;
+  cursor: pointer;
+}
+.gsheet-query {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gsheet-icon-btn {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 0;
+  border-radius: 50%;
+  color: #5f6368;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.gsheet-icon-btn:hover,
+.gsheet-icon-btn:focus-visible {
+  background: #f0f4f9;
+}
+.gsheet-peek-hint {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 0 14px 14px 44px;
+  font-size: 13px;
+  font-family: inherit;
+  color: #5f6368;
+  cursor: pointer;
+}
+.gsheet-frame-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: #fff;
+}
+.gsheet-frame-wrap iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #fff;
+}
+.gsheet-blocked {
+  position: absolute;
+  inset: 0;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+}
+.gsheet-blocked-title {
+  font-size: 17px;
+  font-weight: 700;
+}
+.gsheet-blocked p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #5f6368;
+}
+.gsheet-blocked-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.gsheet-blocked-actions button {
+  border: 1px solid #dadce0;
+  border-radius: 999px;
+  background: #fff;
+  color: #1a73e8;
+  font-size: 14px;
+  font-weight: 600;
+  font-family: inherit;
+  padding: 9px 16px;
+  cursor: pointer;
+}
+.gsheet-blocked-actions button:first-child {
+  background: #1a73e8;
+  border-color: #1a73e8;
+  color: #fff;
+}
+.gsheet-blocked-actions button:hover,
+.gsheet-blocked-actions button:focus-visible {
+  filter: brightness(0.96);
+}
+
 /* ---------- Small screens (phones): tighter toolbar, badge hidden ---------- */
 @media (max-width: 480px) {
   .toolbar {
@@ -699,6 +953,13 @@ body {
   }
   .addr-pill {
     height: 36px;
+  }
+  .addr-go {
+    /* FIX-ADDRBAR-229: pill di HP hanya ~145px — tombol Go (37px)
+       memeras input sampai ~4px (tidak terbaca). Di HP tombol Go
+       keyboard virtual-lah jalur submit-nya (form tetap menanganinya);
+       tombol Go visual hanya tampil di desktop yang punya ruang. */
+    display: none;
   }
   .addr-input {
     /* 16px keeps iOS Safari from auto-zooming the page when the user taps
@@ -734,7 +995,8 @@ body {
   .menu-item,
   .panel-row,
   .overlay,
-  .panel {
+  .panel,
+  .addr-loading {
     transition: none;
     animation: none;
   }
