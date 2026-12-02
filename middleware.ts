@@ -17,6 +17,11 @@ import type { NextRequest } from "next/server";
  * external bridge shim (/shim.js, R2 — without this exclusion the shim
  * request would be rewritten to /pijar/portal/shim.js and 404 upstream,
  * leaving every proxied page without its stay-put/anti-detect protection).
+ * GSEARCH (Des 2026): /api/gsearch is this app's own search API for the
+ * selection-search bottom sheet — without this exclusion the middleware
+ * rewrites it to /pijar/portal/api/gsearch and the sheet gets Pijar HTML
+ * instead of JSON. Only this exact path is excluded, not /api/* (the
+ * Pijar SPA has no /api/gsearch route of its own).
  * P2-6: standard non-Pijar paths (/favicon.ico, /robots.txt, the manifest,
  * /.well-known/*) are also excluded — they used to be rewritten to the
  * portal and fire a slow upstream 404 on every page load.
@@ -86,6 +91,7 @@ export function middleware(req: NextRequest) {
   if (
     pathname === "/" ||
     pathname === "/shim.js" ||
+    pathname === "/api/gsearch" ||
     pathname.startsWith("/_next") ||
     pathname.startsWith("/pijar") ||
     pathname.startsWith("/web") ||

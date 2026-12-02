@@ -672,13 +672,17 @@ export default function Page() {
   const toastTimer = useRef<number | null>(null);
   /** GOOGLE SELECTION-SEARCH (Des 2026, lihat video referensi user):
    *  gelembung kecil di dekat teks yang diseleksi di dalam iframe
-   *  ("G Cari di Google" + "Salin") dan bottom sheet hasil pencarian
-   *  Google (tab bawaan Google, keadaan peek, tutup penuh via X).
-   *  Sumber seleksi: shim postMessage `pijar-selection` (jalur utama)
-   *  + poll fallback 300 ms yang membaca getSelection() iframe aktif
-   *  langsung (same-origin). Bubble HANYA tampil bila sheet tertutup;
-   *  menutup sheet memunculkan lagi bubble bila seleksi masih ada
-   *  (poll yang mengembalikannya). */
+   *  ("G Cari di Google" + "Salin") dan bottom sheet hasil pencarian.
+   *  Sheet TIDAK LAGI memakai iframe Google: Google memblokir IP server
+   *  dengan /sorry/ (dan parse server-side hanya shell kosong), jadi
+   *  sheet memakai daftar hasil dari /api/gsearch (Brave bila key
+   *  dipasang, fallback scrape Bing + filter keamanan/relevansi ketat —
+   *  lihat app/api/gsearch/route.ts). Klik hasil membuka tab biasa di
+   *  dalam web via relay. Sumber seleksi: shim postMessage
+   *  `pijar-selection` (jalur utama) + poll fallback 300 ms yang membaca
+   *  getSelection() iframe aktif langsung (same-origin). Bubble HANYA
+   *  tampil bila sheet tertutup; menutup sheet memunculkan lagi bubble
+   *  bila seleksi masih ada (poll yang mengembalikannya). */
   type SelRect = {
     left: number;
     top: number;
@@ -689,14 +693,31 @@ export default function Page() {
   };
   type SelBubble = { text: string; x: number; y: number };
   type GSheet = { query: string; state: "open" | "peek" };
+  type GSearchResult = {
+    title: string;
+    url: string;
+    snippet: string;
+    displayUrl: string;
+  };
+  type GSearchState = {
+    status: "loading" | "ok" | "empty" | "blocked" | "error";
+    results: GSearchResult[];
+    source: string;
+    message?: string;
+  };
   const [selBubble, setSelBubble] = useState<SelBubble | null>(null);
   const selBubbleRef = useRef<SelBubble | null>(null);
   const [gsheet, setGsheet] = useState<GSheet | null>(null);
   const gsheetRef = useRef<GSheet | null>(null);
   const [gsheetKey, setGsheetKey] = useState(0);
-  const [gsheetBlocked, setGsheetBlocked] = useState(false);
-  const gsheetFrameRef = useRef<HTMLIFrameElement | null>(null);
-  const gsheetLoadedRef = useRef(false);
+  // Hasil sheet dari /api/gsearch (bukan iframe). gsearchFetchedRef
+  // menandai pasangan query+key yang sudah di-fetch supaya peek ->
+  // open tidak mem-fetch ulang; "Coba lagi" menaikkan gsheetKey.
+  // gsearchLatestRef menjaga dari hasil basi: fetch lama yang selesai
+  // belakangan (mis. sesudah ganti query) dibuang.
+  const [gsearch, setGsearch] = useState<GSearchState | null>(null);
+  const gsearchFetchedRef = useRef("");
+  const gsearchLatestRef = useRef("");
   /** P1-5: navigasi terakhir yang dipicu user per tab (address bar / Home).
    * `from` adalah lokasi dokumen yang SEDANG tampil di iframe saat navigasi
    * diminta (ditangkap dari contentWindow, bukan dari tab tercatat — lihat
@@ -1272,8 +1293,7 @@ export default function Page() {
       const q = query.replace(/\s+/g, " ").trim().slice(0, 500);
       if (!q) return;
       hideSelBubble();
-      gsheetLoadedRef.current = false;
-      setGsheetBlocked(false);
+      setGsearch(null);
       setGsheetKey((k) => k + 1);
       setGsheet({ query: q, state: "open" });
     },
@@ -1301,11 +1321,17 @@ export default function Page() {
     showToast("Disalin");
   }, [showToast]);
   // Hasil pencarian sebagai TAB BIASA di dalam web (tombol ↗ di sheet
-  // dan tombol di pesan blokir): memakai searchTarget yang sudah ada
-  // (plain words -> Google via relay), jadi konsisten dengan address bar.
-  const openSearchInNewTab = useCallback(
+  // dan tombol di pesan blokir/kosong): pencarian BING via relay, BUKAN
+  // Google — Google lewat relay kena /sorry/ dari IP server, jadi tab
+  // Google akan gagal juga. searchTarget (Google) tetap dipakai
+  // resolveAddress untuk kata polos di address bar (perilaku lama).
+  const openBingSearchInNewTab = useCallback(
     (query: string) => {
-      const target = searchTarget(query);
+      const target: Target = {
+        kind: "web",
+        host: "www.bing.com",
+        path: `/search?q=${encodeURIComponent(query)}`,
+      };
       const tab = newTab(target.path, target.kind, target.host, desktopMode);
       setTabs((prev) => [...prev, tab]);
       setActiveId(tab.id);
@@ -1313,19 +1339,27 @@ export default function Page() {
     },
     [desktopMode],
   );
-  // Sheet iframe: Google lewat relay kadang menjawab /sorry/ (bot-check
-  // IP datacenter) — deteksi dari location iframe saat load; bila tidak
-  // bisa dibaca (cross-origin) anggap termuat normal.
-  const onGsheetLoad = useCallback(() => {
-    gsheetLoadedRef.current = true;
-    try {
-      const loc = gsheetFrameRef.current?.contentWindow?.location;
-      if (loc && loc.pathname.includes("/sorry")) setGsheetBlocked(true);
-      else setGsheetBlocked(false);
-    } catch {
-      setGsheetBlocked(false);
-    }
-  }, []);
+  // Klik kartu hasil di sheet: buka URL hasil sebagai tab biasa di
+  // dalam web via relay /web/<host>/<path> (bukan window.open).
+  const openGsheetResult = useCallback(
+    (rawUrl: string) => {
+      let u: URL;
+      try {
+        u = new URL(rawUrl);
+      } catch {
+        return;
+      }
+      if (u.protocol !== "http:" && u.protocol !== "https:") return;
+      const host = u.hostname.toLowerCase();
+      if (!host) return;
+      const path = `${u.pathname || "/"}${u.search}${u.hash}`;
+      const tab = newTab(path, "web", host, desktopMode);
+      setTabs((prev) => [...prev, tab]);
+      setActiveId(tab.id);
+      setGsheet(null);
+    },
+    [desktopMode],
+  );
 
   // GOOGLE SELECTION-SEARCH — lifecycle effects.
   useEffect(() => {
@@ -1381,34 +1415,60 @@ export default function Page() {
     }, 300);
     return () => window.clearInterval(t);
   }, [placeSelBubble]);
-  // Sheet yang 15 detik belum termuat = gagal: tampilkan pesan ramah +
-  // Coba lagi / Buka di tab baru (bukan spinner tanpa ujung).
+  // Sheet hasil: ambil daftar dari /api/gsearch saat sheet terbuka
+  // (state "open"). Peek -> open lagi tidak mem-fetch ulang (cap
+  // gsearchFetchedRef); "Coba lagi" menaikkan gsheetKey -> fetch ulang.
+  // SENGAJA tanpa cleanup abort: peek (open -> peek) tidak boleh
+  // membatalkan fetch yang sedang berjalan — bila dibatalkan, buka
+  // lagi tidak mem-fetch ulang (cap stamp masih cocok) dan sheet
+  // mentok di loading. Hasil fetch basi (query sudah diganti) dibuang
+  // lewat guard gsearchLatestRef di bawah; fetch yang ditinggal
+  // (sheet ditutup) selesai diam-diam tanpa mengubah apa pun.
   useEffect(() => {
     if (!gsheet || gsheet.state !== "open") return;
-    const t = window.setTimeout(() => {
-      if (!gsheetLoadedRef.current) setGsheetBlocked(true);
-    }, 15000);
-    return () => window.clearTimeout(t);
+    const stamp = `${gsheet.query}\0${gsheetKey}`;
+    if (gsearchFetchedRef.current === stamp) return;
+    gsearchFetchedRef.current = stamp;
+    gsearchLatestRef.current = stamp;
+    const ctrl = new AbortController();
+    setGsearch({ status: "loading", results: [], source: "" });
+    fetch(`/api/gsearch?q=${encodeURIComponent(gsheet.query)}&hl=id`, {
+      signal: ctrl.signal,
+    })
+      .then(async (res) => {
+        if (gsearchLatestRef.current !== stamp) return;
+        const json = (await res.json().catch(() => null)) as {
+          status?: string;
+          results?: GSearchResult[];
+          source?: string;
+          message?: string;
+        } | null;
+        if (!json || typeof json !== "object") throw new Error("bad json");
+        const status = json.status;
+        setGsearch({
+          status:
+            status === "ok" ||
+            status === "empty" ||
+            status === "blocked" ||
+            status === "error"
+              ? status
+              : "error",
+          results: Array.isArray(json.results) ? json.results : [],
+          source: typeof json.source === "string" ? json.source : "bing",
+          message: typeof json.message === "string" ? json.message : undefined,
+        });
+      })
+      .catch(() => {
+        if (gsearchLatestRef.current !== stamp) return;
+        if (ctrl.signal.aborted) return;
+        setGsearch({
+          status: "error",
+          results: [],
+          source: "bing",
+          message: "Pencarian gagal dimuat. Coba lagi.",
+        });
+      });
   }, [gsheet, gsheetKey]);
-  // Deteksi /sorry/ juga lewat poll 500 ms: redirect JS Google kadang
-  // tidak memicu onLoad yang terbaca tepat waktu, dan navigasi
-  // history.replaceState di dalam halaman Google tidak memicu load
-  // sama sekali. Poll berhenti begitu blocked tampil.
-  useEffect(() => {
-    if (!gsheet || gsheet.state !== "open" || gsheetBlocked) return;
-    const t = window.setInterval(() => {
-      try {
-        const loc = gsheetFrameRef.current?.contentWindow?.location;
-        if (loc && loc.pathname.includes("/sorry")) {
-          gsheetLoadedRef.current = true;
-          setGsheetBlocked(true);
-        }
-      } catch {
-        // Cross-origin / sedang unload — diam.
-      }
-    }, 500);
-    return () => window.clearInterval(t);
-  }, [gsheet, gsheetBlocked]);
 
   // Model scale mode desktop — sama seperti "Situs desktop" Chrome di HP:
   // iframe di-layout selebar 1280px dan setinggi AREA TERLIHAT / scale, lalu
@@ -3031,21 +3091,19 @@ export default function Page() {
         </div>
       )}
 
-      {/* GOOGLE SELECTION-SEARCH — bottom sheet hasil pencarian Google
-          lewat relay (tab Semua/Gambar/Video/dll. adalah tab bawaan
-          halaman Google sendiri, bukan buatan kita). Keadaan peek seperti
-          di video ("Ketuk untuk melihat hasil penelusuran"); ketuk bilah
-          peek membuka lagi; X menutup penuh. Iframe sheet TIDAK
-          didaftarkan di iframeRefs — pesannya (pijar-nav, pijar-selection)
-          diabaikan parent, dan klik hasil di dalam sheet fallback
-          same-frame (tetap di dalam sheet). */}
+      {/* GOOGLE SELECTION-SEARCH — bottom sheet hasil pencarian dari
+          /api/gsearch (daftar hasil UI kita sendiri, BUKAN iframe
+          Google — Google diblokir IP server). Keadaan peek seperti di
+          video ("Ketuk untuk melihat hasil penelusuran"); ketuk bilah
+          peek membuka lagi; X menutup penuh. Klik kartu hasil membuka
+          URL-nya sebagai tab biasa di dalam web. */}
       {gsheet && (
         <div
           className={`gsheet${gsheet.state === "peek" ? " gsheet-peek" : ""}`}
           data-gsel
           data-testid="gsel-sheet"
           role="dialog"
-          aria-label="Hasil penelusuran Google"
+          aria-label="Hasil penelusuran"
         >
           <span className="gsheet-grip" aria-hidden="true" />
           <div
@@ -3086,7 +3144,7 @@ export default function Page() {
               title="Buka di tab baru"
               onClick={(e) => {
                 e.stopPropagation();
-                openSearchInNewTab(gsheet.query);
+                openBingSearchInNewTab(gsheet.query);
               }}
             >
               ↗
@@ -3117,47 +3175,86 @@ export default function Page() {
               Ketuk untuk melihat hasil penelusuran
             </button>
           ) : (
-            <div className="gsheet-frame-wrap">
-              <iframe
-                key={gsheetKey}
-                ref={gsheetFrameRef}
-                src={`/web/${SEARCH_HOST}/search?q=${encodeURIComponent(gsheet.query)}&hl=id`}
-                title="Hasil penelusuran Google"
-                data-testid="gsel-frame"
-                onLoad={onGsheetLoad}
-              />
-              {gsheetBlocked && (
-                <div className="gsheet-blocked" data-testid="gsel-blocked">
-                  <div className="gsheet-blocked-title">
-                    Google meminta verifikasi
-                  </div>
-                  <p>
-                    Google memblokir penelusuran ini dari server (atau
-                    halaman gagal dimuat). Coba lagi, atau buka hasilnya
-                    sebagai tab biasa di dalam web.
-                  </p>
-                  <div className="gsheet-blocked-actions">
-                    <button
-                      type="button"
-                      data-testid="gsel-retry"
-                      onClick={() => {
-                        gsheetLoadedRef.current = false;
-                        setGsheetBlocked(false);
-                        setGsheetKey((k) => k + 1);
-                      }}
-                    >
-                      Coba lagi
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="gsel-open-tab-blocked"
-                      onClick={() => openSearchInNewTab(gsheet.query)}
-                    >
-                      Buka di tab baru
-                    </button>
-                  </div>
+            <div className="gsheet-body" data-testid="gsel-body">
+              {(!gsearch || gsearch.status === "loading") && (
+                <div
+                  className="gsheet-results"
+                  data-testid="gsel-loading"
+                  aria-busy="true"
+                >
+                  {[0, 1, 2].map((i) => (
+                    <div key={i} className="gsheet-skeleton" aria-hidden="true">
+                      <span className="gsheet-skeleton-line gsheet-skeleton-title" />
+                      <span className="gsheet-skeleton-line gsheet-skeleton-url" />
+                      <span className="gsheet-skeleton-line" />
+                      <span className="gsheet-skeleton-line gsheet-skeleton-short" />
+                    </div>
+                  ))}
                 </div>
               )}
+              {gsearch && gsearch.status === "ok" && (
+                <>
+                  <div className="gsheet-results" data-testid="gsel-results">
+                    {gsearch.results.map((r) => (
+                      <button
+                        key={r.url}
+                        type="button"
+                        className="gsheet-result"
+                        data-testid="gsel-result"
+                        onClick={() => openGsheetResult(r.url)}
+                      >
+                        <span className="gsheet-result-title">{r.title}</span>
+                        <span className="gsheet-result-url">{r.displayUrl}</span>
+                        {r.snippet ? (
+                          <span className="gsheet-result-snippet">{r.snippet}</span>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="gsheet-source">
+                    Hasil dari {gsearch.source === "brave" ? "Brave" : "Bing"}
+                  </div>
+                </>
+              )}
+              {gsearch &&
+                (gsearch.status === "empty" ||
+                  gsearch.status === "blocked" ||
+                  gsearch.status === "error") && (
+                  <div
+                    className="gsheet-blocked"
+                    data-testid={
+                      gsearch.status === "empty" ? "gsel-empty" : "gsel-blocked"
+                    }
+                  >
+                    <div className="gsheet-blocked-title">
+                      {gsearch.status === "empty"
+                        ? "Tidak ada hasil"
+                        : gsearch.status === "blocked"
+                          ? "Pencarian diblokir"
+                          : "Pencarian gagal"}
+                    </div>
+                    <p>
+                      {gsearch.message ??
+                        "Pencarian tidak bisa menampilkan hasil. Coba lagi, atau buka hasilnya sebagai tab biasa di dalam web."}
+                    </p>
+                    <div className="gsheet-blocked-actions">
+                      <button
+                        type="button"
+                        data-testid="gsel-retry"
+                        onClick={() => setGsheetKey((k) => k + 1)}
+                      >
+                        Coba lagi
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="gsel-open-tab-blocked"
+                        onClick={() => openBingSearchInNewTab(gsheet.query)}
+                      >
+                        Buka di tab baru
+                      </button>
+                    </div>
+                  </div>
+                )}
             </div>
           )}
         </div>
