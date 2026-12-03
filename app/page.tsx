@@ -148,11 +148,44 @@ function searchTarget(query: string): Target {
   };
 }
 
+/** Bersihkan teks seleksi sebelum dipakai sebagai kueri / salinan /
+ *  terjemahan / soal ChatGPT (item 2, Des 2026):
+ *  - rapikan spasi;
+ *  - buang penanda catatan kaki yang ikut terseleksi dari halaman
+ *    (mis. Wikipedia: "[note 1]", "[1]", "[catatan 1]", "[ref 1]") —
+ *    penanda itu bukan bagian dari teks yang dimaksud user;
+ *  - TIDAK PERNAH memotong kepala teks: teks lengkap dipertahankan,
+ *    cap 500 karakter hanya memotong ujung (seperti sebelumnya).
+ *  Corong tunggal: placeSelBubble (semua aksi gelembung membaca
+ *  selBubble.text yang sudah bersih) + openGsheet/openTranslateSelection
+ *  (kueri yang diketik langsung / dari address bar ikut dibersihkan).
+ *  Root cause temuan live ("ynthesis[note 1] is a system of
+ *  biological"): penanda "[note 1]" memang bagian dari text node
+ *  halaman sehingga sel.toString() membawanya apa adanya; tidak ada
+ *  jalur kode yang memotong kepala teks ("Photo" yang hilang di awal
+ *  tidak bisa direproduksi dari kode — kemungkinan presisi drag saat
+ *  tes live; dengan helper ini teks lengkap yang terseleksi selalu
+ *  diteruskan utuh). */
+function cleanSelectionText(text: string): string {
+  return text
+    .replace(/\s+/g, " ")
+    .replace(/\[\s*(?:note|catatan|ref|r)\s*\d+\s*\]/gi, "")
+    .replace(/\[\d+\]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 500);
+}
+
 /** Resolve whatever the user typed in the address bar into a tab target:
  *  - a leading "/" -> Pijar path (existing behaviour)
  *  - the Pijar host -> Pijar tab (existing behaviour)
  *  - domain-like input, with or without scheme -> web tab via the generic relay
- *  - plain words -> Google search (also via the relay)
+ *  - plain words -> search target (Google, via the relay). CATATAN: target
+ *    itu TIDAK PERNAH jadi tab — navigateActive mengalihkan target
+ *    pencarian ke sheet pencarian internal (/api/gsearch), karena Google
+ *    lewat relay selalu kena /sorry/ + reCAPTCHA dari IP server (item 1,
+ *    Des 2026). searchTarget dipertahankan sebagai bentuk target supaya
+ *    resolveAddress tetap total; pengalihan terjadi di navigateActive.
  *  B2.3: fragment (#...) DIPERTAHANKAN pada path yang dihasilkan — link
  *  ujian ber-hash-routing (#/exam/..., #/token/...) kehilangan fragment
  *  bila dibuang di sini. Fragment dipisah SEBELUM host/path dipecah,
@@ -707,6 +740,15 @@ export default function Page() {
   const [viewportHeight, setViewportHeight] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  /* Mirror ref menuOpen untuk listener keydown (pola sama seperti
+     vaultOpenRef / shortcutsOpenRef): listener Esc di bawah hanya
+     di-re-register sekali (dep []), jadi tanpa ref ini ia membaca
+     menuOpen basi dan Esc tidak pernah menutup menu (tes live 3 Des
+     20:22-20:47: Esc saat menu terbuka = no-op). */
+  const menuOpenRef = useRef(false);
+  useEffect(() => {
+    menuOpenRef.current = menuOpen;
+  }, [menuOpen]);
   /* FILE-VAULT: awal — state popup Simpanan File & Foto */
   const [vaultOpen, setVaultOpen] = useState(false);
   /* Mirror ref vaultOpen untuk listener keydown (pola sama seperti
@@ -768,17 +810,21 @@ export default function Page() {
        mengembalikan true).
      - Esc dikecualikan dari guard mengetik: Esc di address bar sudah
        blur (onKeyDown input) dan Esc harus tetap menutup sheet / panel
-       pintasan. Bila sheet/panel terbuka, hentikan propagasi supaya
+       pintasan / menu. Bila sheet/panel/menu terbuka, hentikan propagasi supaya
        handler Esc yang sudah ada (vault, restore Chrome) tidak ikut
        jalan di tekanan yang sama — urutan prioritas §4.3 peta:
-       sheet → panel pintasan → (vault → tampilkan Chrome, oleh handler
-       lama). Bila sheet/panel tertutup, Esc dibiarkan lewat ke handler
+       sheet → panel pintasan → menu → (vault → tampilkan Chrome, oleh handler
+       lama). Bila sheet/panel/menu tertutup, Esc dibiarkan lewat ke handler
        lama seperti biasa. */
   useEffect(() => {
     const onWebKey = (e: KeyboardEvent) => {
       if (e.repeat) return;
       if (e.key === "Escape") {
-        if (gsheetRef.current || shortcutsOpenRef.current) {
+        if (
+          gsheetRef.current ||
+          shortcutsOpenRef.current ||
+          menuOpenRef.current
+        ) {
           e.preventDefault();
           e.stopImmediatePropagation();
           runShortcutRef.current("esc");
@@ -837,7 +883,7 @@ export default function Page() {
   type GSheet = {
     query: string;
     state: "open" | "peek";
-    mode: "search" | "translate";
+    mode: "search" | "translate" | "ocr";
   };
   type GSearchResult = {
     title: string;
@@ -867,6 +913,20 @@ export default function Page() {
   const [tsel, setTsel] = useState<TSelState | null>(null);
   const tselFetchedRef = useRef("");
   const tselLatestRef = useRef("");
+  /** PANEL HASIL OCR (Des 2026, item 5): hasil OCR sebelumnya HANYA
+   *  ditempel sebagai overlay di atas gambar (in-place) + toast —
+   *  tidak ada teks yang bisa dibaca/disalin di satu tempat. Panel ini
+   *  memakai shell .gsheet yang sama (mode "ocr"): daftar baris OCR
+   *  (teks asli + terjemahan bila ada) + tombol "Salin teks OCR".
+   *  Diisi runOcrTranslate untuk jalan OCR MANUAL (toggle "Terjemah
+   *  gambar (OCR)") — jalan terjemah halaman TIDAK membuka panel
+   *  (mengganggu bacaan). ocrRunRef membedakan run baru (ganti isi)
+   *  dari gambar berikutnya dalam run yang sama (tambah isi). */
+  type OcrPanelLine = { original: string; translated: string };
+  const [ocrLines, setOcrLines] = useState<OcrPanelLine[]>([]);
+  const ocrRunRef = useRef<{ tabId: string; requestId: number } | null>(
+    null,
+  );
   /** TERJEMAH HALAMAN (Des 2026): status per tab, IN-MEMORY saja —
    *  jangan masuk PersistedState (dokumen baru = shim baru, status
    *  harus di-re-kirim saat onLoad; reloadKey/src tidak boleh membawa
@@ -954,12 +1014,16 @@ export default function Page() {
   // recollect: collect ulang terjadwal (teks baru pasca-apply);
   // zeroStreak: berapa collect ulang berturut-turut tanpa teks baru;
   // retriedEmpty: sudah re-scan sekali saat collect pertama 0 teks.
+  // newDoc (RELOADFIX, 3 Des 2026): collect ini diminta untuk
+  // DOKUMEN BARU (navigasi penuh/reload) — done0-nya harus 0 secara
+  // sinkron, bukan dibaca dari trPageRef yang belum ter-flush.
   const trPendingRef = useRef<{
     tabId: string;
     requestId: number;
     recollect?: boolean;
     zeroStreak?: number;
     retriedEmpty?: boolean;
+    newDoc?: boolean;
   } | null>(null);
   // FIX2 (item 3): dokumen yang terakhir dikirimi collect per tab —
   // identitas dokumen untuk membedakan "load event terlambat dari
@@ -971,6 +1035,13 @@ export default function Page() {
   // Teks asli yang sudah diterjemahkan per tab — dipakai re-collect
   // untuk membedakan teks BARU dari yang sudah dikenal.
   const trDoneTextsRef = useRef(new Map<string, Set<string>>());
+  // RELOADFIX (3 Des 2026): jumlah id yang BENAR-BENAR sudah
+  // diterapkan (apply) ke DOKUMEN yang sedang tampil, per tab —
+  // penentu kejujuran toast akhir. Direset ke 0 tiap dokumen baru
+  // (requestPageTranslateCollect); naik hanya lewat applyUniq.
+  // Tanpa ini, recollect dokumen baru yang uniq=0 mengklaim sukses
+  // padahal 0 teks diterapkan ke dokumen baru (bug reload live).
+  const trDocAppliedRef = useRef(new Map<string, number>());
   // FIX3 (item 3): teks yang GAGAL diterjemahkan per tab (teks asli
   // -> jumlah id/node) — gagal batch maupun failed:true dari partial
   // budget-cut. Dipakai (a) toast akhir yang jujur LINTAS ronde:
@@ -1664,7 +1735,7 @@ export default function Page() {
   const placeSelBubble = useCallback(
     (text: string, rect: SelRect | null, frame: HTMLIFrameElement | null) => {
       if (!frame || gsheetRef.current) return;
-      const clean = text.replace(/\s+/g, " ").trim().slice(0, 500);
+      const clean = cleanSelectionText(text);
       if (!clean) return;
       const fr = frame.getBoundingClientRect();
       const iw = frame.contentWindow?.innerWidth || 0;
@@ -1704,7 +1775,7 @@ export default function Page() {
   );
   const openGsheet = useCallback(
     (query: string) => {
-      const q = query.replace(/\s+/g, " ").trim().slice(0, 500);
+      const q = cleanSelectionText(query);
       if (!q) return;
       hideSelBubble();
       clearFrameSelection();
@@ -1719,7 +1790,7 @@ export default function Page() {
   // fetch ulang peek -> open, "Coba lagi" menaikkan gsheetKey).
   const openTranslateSelection = useCallback(
     (text: string) => {
-      const q = text.replace(/\s+/g, " ").trim().slice(0, 500);
+      const q = cleanSelectionText(text);
       if (!q) return;
       hideSelBubble();
       clearFrameSelection();
@@ -1756,8 +1827,38 @@ export default function Page() {
     // "nge-stay" item 1, Des 2026.
     hideSelBubble();
     clearFrameSelection();
-    showToast("Disalin");
+    // Konfirmasi HARUS sempat terlihat: durasi default 1.800 ms
+    // terlalu singkat untuk tertangkap verifikasi live (temuan item 6)
+    // — pola yang sama seperti toast akhir terjemah halaman (6 dtk);
+    // untuk salinan 3 dtk cukup.
+    showToast("Disalin", { durationMs: 3000 });
   }, [copyText, hideSelBubble, clearFrameSelection, showToast]);
+  // Salin SINKRON (execCommand) — dipakai openChatGPT supaya salinan
+  // terjadi dalam gesture klik yang sama dengan window.open (item 3).
+  // Mengembalikan false bila browser menolak — pemanggil memakai
+  // copyText (async) sebagai fallback. textarea disembunyikan fixed
+  // supaya tidak menggeser layout / memicu scroll.
+  const copyTextSync = useCallback((text: string): boolean => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch {
+        ok = false;
+      }
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
   // TANYA CHATGPT (Des 2026): salin soal lalu buka ChatGPT sebagai
   // jendela POPUP (bukan tab baru — permintaan user 3 Des 2026).
   // window.open dengan fitur ukuran (width/height) + nama jendela
@@ -1774,57 +1875,83 @@ export default function Page() {
   // JANGAN embed ChatGPT di iframe/popup dalam web — display-only.
   // Bila popup diblokir browser (window.open mengembalikan null),
   // toast jujur: soal tetap tersalin, user membuka chatgpt.com manual.
-  const openChatGPT = useCallback(async () => {
+  // URUTAN KRITIS (item 3, temuan live Des 2026): window.open HARUS
+  // dipanggil SINKRON di dalam handler klik — SEBELUM await apa pun.
+  // Versi lama `await copyText(text)` dulu: await memutus user gesture
+  // sehingga browser membuka TAB BARU (bukan popup 480x700), dan
+  // clipboard.writeText yang gagal diam-diam membuat toast tetap
+  // mengklaim "disalin" padahal clipboard masih berisi teks LAMA
+  // (tempelan di ChatGPT jadi teks tak berhubungan). Kini: (1) popup
+  // dibuka sinkron; (2) teks segar (dibaca dari selBubbleRef saat klik)
+  // disalin sinkron (copyTextSync, masih dalam gesture) dengan fallback
+  // clipboard API bila gagal; (3) toast sukses hanya bila salinan
+  // benar-benar berhasil, bila tidak toast gagal yang jujur.
+  const openChatGPT = useCallback(() => {
     const text = selBubbleRef.current?.text ?? "";
     if (!text) return;
-    await copyText(text);
-    hideSelBubble();
-    // Hapus seleksi di iframe aktif supaya poll fallback 300 ms tidak
-    // memunculkan lagi gelembungnya (poll hanya mengatur, tidak pernah
-    // menghapus; shim mengirim pijar-selection kosong saat seleksi
-    // dibatalkan). Teks sudah disalin, jadi seleksi tidak lagi perlu.
-    clearFrameSelection();
-    // Pakai lagi jendela popup yang masih hidup (jangan menumpuk satu
-    // popup per ketuk) — cukup difokuskan, soal baru sudah disalin.
+    // (1) Popup SINKRON dalam gesture klik — sebelum await / salin apa pun.
     const prev = chatgptWinRef.current;
+    let blocked = false;
     if (prev && !prev.closed) {
+      // Pakai lagi jendela popup yang masih hidup (jangan menumpuk satu
+      // popup per ketuk) — cukup difokuskan, soal baru sudah disalin.
       try {
         prev.focus();
       } catch {
         // Fokus lintas origin gagal — abaikan, jendela sudah ada.
       }
-      showToast("Soal disalin — tempel di ChatGPT");
+    } else {
+      const w = 480;
+      const h = 700;
+      const left = Math.max(0, Math.round((window.innerWidth - w) / 2));
+      const top = Math.max(0, Math.round((window.innerHeight - h) / 2));
+      // JANGAN pakai "noopener" di string fitur: sesuai spesifikasi,
+      // window.open dengan noopener SELALU mengembalikan null — padahal
+      // null itulah penanda popup diblokir di bawah, jadi toast akan
+      // selalu (salah) bilang diblokir dan nama jendela tidak dipakai
+      // ulang (terbukti di uji ulang 3 Des 2026: 10 klik = 10 popup).
+      // Sebagai gantinya, putuskan opener secara eksplisit sesudah
+      // jendela berhasil dibuka (properti opener bisa ditulis lintas
+      // origin) — popup tetap tidak bisa mengakses halaman ini.
+      const win = window.open(
+        "https://chatgpt.com",
+        "chatgpt-popup",
+        `width=${w},height=${h},left=${left},top=${top}`,
+      );
+      if (win) {
+        chatgptWinRef.current = win;
+        try {
+          win.opener = null;
+        } catch {
+          // Lintas origin — abaikan, jendela sudah terbuka.
+        }
+      } else {
+        blocked = true;
+      }
+    }
+    // Hapus seleksi di iframe aktif supaya poll fallback 300 ms tidak
+    // memunculkan lagi gelembungnya (poll hanya mengatur, tidak pernah
+    // menghapus; shim mengirim pijar-selection kosong saat seleksi
+    // dibatalkan). Teks sudah disalin, jadi seleksi tidak lagi perlu.
+    hideSelBubble();
+    clearFrameSelection();
+    // (2) Salin teks segar — sinkron dulu, fallback async bila gagal.
+    const blockedMsg =
+      "Popup diblokir — soal sudah disalin, buka chatgpt.com";
+    if (copyTextSync(text)) {
+      showToast(blocked ? blockedMsg : "Soal disalin — tempel di ChatGPT");
       return;
     }
-    const w = 480;
-    const h = 700;
-    const left = Math.max(0, Math.round((window.innerWidth - w) / 2));
-    const top = Math.max(0, Math.round((window.innerHeight - h) / 2));
-    // JANGAN pakai "noopener" di string fitur: sesuai spesifikasi,
-    // window.open dengan noopener SELALU mengembalikan null — padahal
-    // null itulah penanda popup diblokir di bawah, jadi toast akan
-    // selalu (salah) bilang diblokir dan nama jendela tidak dipakai
-    // ulang (terbukti di uji ulang 3 Des 2026: 10 klik = 10 popup).
-    // Sebagai gantinya, putuskan opener secara eksplisit sesudah
-    // jendela berhasil dibuka (properti opener bisa ditulis lintas
-    // origin) — popup tetap tidak bisa mengakses halaman ini.
-    const win = window.open(
-      "https://chatgpt.com",
-      "chatgpt-popup",
-      `width=${w},height=${h},left=${left},top=${top}`,
-    );
-    if (win) {
-      chatgptWinRef.current = win;
-      try {
-        win.opener = null;
-      } catch {
-        // Lintas origin — abaikan, jendela sudah terbuka.
-      }
-      showToast("Soal disalin — tempel di ChatGPT");
-    } else {
-      showToast("Popup diblokir — soal sudah disalin, buka chatgpt.com");
-    }
-  }, [copyText, hideSelBubble, clearFrameSelection, showToast]);
+    void copyText(text)
+      .then(() => {
+        showToast(
+          blocked ? blockedMsg : "Soal disalin — tempel di ChatGPT",
+        );
+      })
+      .catch(() => {
+        showToast("Gagal menyalin soal — salin manual dari halaman");
+      });
+  }, [copyText, copyTextSync, hideSelBubble, clearFrameSelection, showToast]);
   // Salin hasil terjemahan seleksi dari sheet mode "translate"
   // (pola clipboard yang sama seperti copySelection di atas).
   const copyTranslation = useCallback(async () => {
@@ -1849,8 +1976,10 @@ export default function Page() {
   // Hasil pencarian sebagai TAB BIASA di dalam web (tombol ↗ di sheet
   // dan tombol di pesan blokir/kosong): pencarian BING via relay, BUKAN
   // Google — Google lewat relay kena /sorry/ dari IP server, jadi tab
-  // Google akan gagal juga. searchTarget (Google) tetap dipakai
-  // resolveAddress untuk kata polos di address bar (perilaku lama).
+  // Google akan gagal juga. Kata polos di address bar TIDAK lagi jadi
+  // tab Google (navigateActive mengalihkannya ke sheet internal
+  // /api/gsearch, item 1 Des 2026) — tombol ini satu-satunya jalur tab
+  // pencarian, dan ia memakai Bing.
   const openBingSearchInNewTab = useCallback(
     (query: string) => {
       const target: Target = {
@@ -2006,9 +2135,26 @@ export default function Page() {
       // FIX3 (item 3): dokumen BARU juga mereset daftar teks gagal —
       // kegagalan halaman lama tidak boleh menodai toast halaman baru
       // (store ini kunci per teks, bukan per dokumen).
+      // RELOADFIX (3 Des 2026): dokumen BARU = SEMUA state per-dokumen
+      // lama tidak berlaku — teks "dikenal", antrean, stream, dan
+      // hitungan apply milik dokumen yang sudah mati. Tanpa reset ini
+      // processRound melewati ~7.800 teks dokumen baru sebagai
+      // "dikenal" lalu toast mengklaim sukses tanpa satu apply pun
+      // (Jalur B bug reload live); stream lama juga menelan chunk
+      // collect dokumen baru sampai timeout (Jalur A). Dokumen yang
+      // SAMA (recollect / collect susulan) TIDAK di-reset: prevDoc
+      // identik — dan collect pertama tab (prevDoc undefined) ikut
+      // jalur baru (map masih kosong, jadi no-op).
       const prevDoc = trCollectDocRef.current.get(tabId);
-      if (prevDoc && prevDoc !== frame.contentDocument)
+      const isNewDoc = prevDoc !== frame.contentDocument;
+      if (isNewDoc) {
         trFailedTextsRef.current.delete(tabId);
+        trDoneTextsRef.current.delete(tabId);
+        trQueueRef.current.delete(tabId);
+        trStreamRef.current.delete(tabId);
+        trQueueExtraRef.current.set(tabId, 0);
+        trDocAppliedRef.current.set(tabId, 0);
+      }
       trCollectDocRef.current.set(tabId, frame.contentDocument);
       const requestId = ++trRequestIdRef.current;
       trPendingRef.current = {
@@ -2017,6 +2163,7 @@ export default function Page() {
         recollect: opts?.recollect,
         zeroStreak: opts?.zeroStreak,
         retriedEmpty: opts?.retriedEmpty,
+        newDoc: isNewDoc,
       };
       trGenRef.current += 1;
       const gen = trGenRef.current;
@@ -2283,6 +2430,37 @@ export default function Page() {
         }
         return out;
       };
+      // RUMUS (item 2, Des 2026): teks yang SELURUHNYA rumus kimia
+      // (CO2, H2O, 6CO2, ...) tidak diterjemahkan — pakai teks asli.
+      // Aturan yang SAMA seperti shim (__trIsFormulaText) dan server
+      // (isFormulaText di app/api/translate/route.ts): sisa sesudah
+      // spasi/angka/operator dibuang harus tersusun dari simbol unsur
+      // tabel periodik, lalu harus ada angka, simbol 2-huruf, atau
+      // tepat 2 simbol 1-huruf. Teks biasa tidak kena ("HELLO" /
+      // "Photosynthesis" gagal uji simbol). Lapis runner ini menutup
+      // cache klien lama berisi terjemahan rusak ("BERSAMA 2") dan
+      // server versi lama yang mengembalikan rumus yang sudah dirusak.
+      const FORMULA_ELEMENT_SYMS =
+        "He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca|Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|Ge|As|Se|Br|Kr|Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|Tb|Dy|Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|Np|Pu|Am|Cm|Bk|Cf|Es|Fm|Md|No|Lr|Rf|Db|Sg|Bh|Hs|Mt|Ds|Rg|Cn|Nh|Fl|Mc|Lv|Ts|Og|H|B|C|N|O|F|P|S|K|V|Y|I|W|U";
+      const isFormulaText = (text: string): boolean => {
+        const t = text.trim();
+        if (!t || !/[A-Za-z]/.test(t)) return false;
+        const rest = t.replace(
+          /[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079\u207A\u207B\s+\-−→⇌=·•().,/:^]+/g,
+          "",
+        );
+        if (!rest) return false;
+        const seqRe = new RegExp(`^(?:${FORMULA_ELEMENT_SYMS})+$`);
+        if (!seqRe.test(rest)) return false;
+        const syms = rest.match(
+          new RegExp(`(?:${FORMULA_ELEMENT_SYMS})`, "g"),
+        );
+        if (!syms || syms.join("") !== rest) return false;
+        if (/[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079]/.test(t))
+          return true;
+        if (syms.some((s) => s.length === 2)) return true;
+        return syms.length === 2;
+      };
       let done = done0;
       // FIX5 (b): penghitung progres yang jujur.
       // - totalRun: total BERJALAN — tumbuh saat teks baru masuk lewat
@@ -2372,6 +2550,14 @@ export default function Page() {
           }
         }
         done += added;
+        // RELOADFIX (3 Des 2026): hitung apply nyata ke dokumen ini —
+        // satu-satunya bukti untuk toast sukses (lihat blok toast akhir
+        // di bawah). Hanya naik di sini, direset tiap dokumen baru.
+        if (added > 0)
+          trDocAppliedRef.current.set(
+            tabId,
+            (trDocAppliedRef.current.get(tabId) ?? 0) + added,
+          );
         setTrPageEntry(tabId, { done, total: shownTotal() });
         progressToast();
       };
@@ -2436,6 +2622,16 @@ export default function Page() {
                 typeof tr.original === "string" &&
                 typeof tr.translated === "string"
               ) {
+                // RUMUS (item 2): pertahanan lapis runner — bila
+                // server (versi lama) mengembalikan rumus yang sudah
+                // dirusak MT, paksa kembali ke teks asli dan timpa
+                // cache klien dengan yang asli. Bukan "gagal": rumus
+                // memang tidak diterjemahkan.
+                if (isFormulaText(tr.original)) {
+                  byText.set(tr.original, tr.original);
+                  trCacheRef.current.set(tr.original, tr.original);
+                  continue;
+                }
                 byText.set(tr.original, tr.translated);
                 if (tr.failed === true) failed.add(tr.original);
                 else trCacheRef.current.set(tr.original, tr.translated);
@@ -2587,6 +2783,15 @@ export default function Page() {
         const toFetch: Uniq[] = [];
         const longParents: { parent: Uniq; chunks: LongChunk[] }[] = [];
         for (const u of uniq) {
+          // RUMUS (item 2): teks yang seluruhnya rumus kimia (CO2,
+          // H2O, 6CO2, ...) TIDAK diterjemahkan — pakai teks asli.
+          // Juga menutup cache klien lama yang berisi terjemahan
+          // rusak ("BERSAMA 2") dari sebelum perbaikan ini.
+          if (isFormulaText(u.text)) {
+            for (const id of u.ids) translatedById.set(id, u.text);
+            preTranslated.push(u);
+            continue;
+          }
           if (u.text.length > 1500) {
             longParents.push({ parent: u, chunks: splitLongText(u.text, 1500) });
             continue;
@@ -2903,6 +3108,7 @@ export default function Page() {
           setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
           trDoneTextsRef.current.delete(tabId);
           trFailedTextsRef.current.delete(tabId);
+          trDocAppliedRef.current.delete(tabId);
           // FIX5 (c): toast akhir — 6 dtk + tercatat.
           showFinalTranslateToast(
             first === "failed-rate"
@@ -3020,13 +3226,29 @@ export default function Page() {
         // FIX3 (item 3): "Halaman diterjemahkan" HANYA bila
         // failedTotal === 0 — selama masih ada teks gagal (run ini
         // atau ronde sebelumnya), toastnya sebagian, bukan sukses.
+        // RELOADFIX (3 Des 2026): failedTotal === 0 saja TIDAK CUKUP
+        // — run dokumen baru yang uniq=0 (0 apply) tetap lolos
+        // syarat itu dan mengklaim sukses palsu pasca-reload. Toast
+        // sukses HANYA bila ada apply nyata: run ini menerapkan teks
+        // (done > done0) ATAU dokumen ini sudah pernah diterapkan
+        // sebelumnya (recollect ronde berikutnya pada dokumen yang
+        // sama yang memang sudah lengkap). Bila tidak ada apply sama
+        // sekali di dokumen ini, tampilkan toast jujur — collect ulang
+        // dijadwalkan lewat recollect afterStream, bukan klaim sukses.
+        const appliedThisDoc = trDocAppliedRef.current.get(tabId) ?? 0;
+        const hasRealApply = done > done0 || appliedThisDoc > 0;
         if (!hardStopShown && !opts?.quiet) {
           if (failedTotal > 0 && !opts?.followUp)
             showFinalTranslateToast(
               `Sebagian teks gagal diterjemahkan — ${failedTotal} teks dibiarkan aslinya`,
             );
           else if (!opts?.followUp)
-            showFinalTranslateToast("Halaman diterjemahkan");
+            if (hasRealApply)
+              showFinalTranslateToast("Halaman diterjemahkan");
+            else
+              showFinalTranslateToast(
+                "Terjemahan belum diterapkan — mencoba lagi…",
+              );
         } else if (
           !hardStopShown &&
           opts?.quiet &&
@@ -3037,7 +3259,12 @@ export default function Page() {
             showFinalTranslateToast(
               `Sebagian teks gagal diterjemahkan — ${failedTotal} teks dibiarkan aslinya`,
             );
-          else showFinalTranslateToast("Halaman diterjemahkan");
+          else if (hasRealApply)
+            showFinalTranslateToast("Halaman diterjemahkan");
+          else
+            showFinalTranslateToast(
+              "Terjemahan belum diterapkan — mencoba lagi…",
+            );
         }
       } finally {
         window.clearInterval(heartbeatTimer);
@@ -3058,6 +3285,48 @@ export default function Page() {
       acquireTranslateToken,
     ],
   );
+  // PANEL HASIL OCR (item 5, Des 2026): catat baris OCR (teks asli +
+  // terjemahan bila ada) dari satu jalan OCR manual ke state panel,
+  // lalu buka panel (sheet mode "ocr") bila belum ada sheet terbuka.
+  // Run baru (requestId/tabId berbeda) mengganti isi; gambar
+  // berikutnya dalam run yang sama menambah isi (dedupe per teks
+  // asli). Bila sheet lain (search/translate) sedang terbuka, hasil
+  // tetap dicatat tanpa merebut sheet — panel tidak dibuka paksa.
+  // HARUS didefinisikan sebelum runOcrTranslate (dep array-nya memakai
+  // callback ini — definisi di bawah = TDZ).
+  const recordOcrPanelLines = useCallback(
+    (
+      tabId: string,
+      requestId: number,
+      newLines: OcrPanelLine[],
+    ) => {
+      if (newLines.length === 0) return;
+      const cur = ocrRunRef.current;
+      const sameRun =
+        !!cur && cur.tabId === tabId && cur.requestId === requestId;
+      if (!sameRun) {
+        ocrRunRef.current = { tabId, requestId };
+        setOcrLines(newLines);
+      } else {
+        setOcrLines((prev) => {
+          const seen = new Set(prev.map((p) => p.original));
+          const add = newLines.filter((l) => !seen.has(l.original));
+          return add.length > 0 ? [...prev, ...add] : prev;
+        });
+      }
+      if (!gsheetRef.current) {
+        setGsheet({ query: "Hasil OCR gambar", state: "open", mode: "ocr" });
+      }
+    },
+    [],
+  );
+  // Salin SEMUA teks hasil OCR (teks asli, per baris) dari panel.
+  const copyOcrResults = useCallback(async () => {
+    const text = ocrLines.map((l) => l.original).join("\n");
+    if (!text) return;
+    await copyText(text);
+    showToast("Hasil OCR disalin", { durationMs: 3000 });
+  }, [ocrLines, copyText, showToast]);
   // TERJEMAH OCR (§12b): shim mengirim hasil OCR per gambar (satu
   // pesan per gambar, lines = baris OCR + bbox dalam koordinat piksel
   // gambar). Parent menerjemahkan tiap baris lewat /api/translate
@@ -3234,6 +3503,22 @@ export default function Page() {
         imageId,
         lines: outLines,
       });
+      // PANEL HASIL OCR (item 5): jalan OCR MANUAL (toggle OCR, bukan
+      // terjemah halaman) ikut dicatat ke panel — SEMUA baris OCR
+      // gambar ini (teks asli + terjemahan bila ada; baris yang gagal
+      // diterjemahkan tetap tampil dengan teks aslinya, supaya teks
+      // hasil OCR bisa dibaca/disalin meski terjemahan gagal).
+      // Panel dibuka recordOcrPanelLines bila belum ada sheet terbuka.
+      if (stillManualPending || stillManualOn) {
+        recordOcrPanelLines(
+          tabId,
+          requestId,
+          lines.map((l) => ({
+            original: l.text,
+            translated: translatedByText.get(l.text) ?? "",
+          })),
+        );
+      }
       // FIX5 (c): jangan timpa toast akhir terjemah halaman yang baru
       // tampil (<6 dtk) — toast OCR per gambar dulu menimpa toast
       // sukses halaman sesaat sesudah run selesai, sehingga toast
@@ -3242,7 +3527,7 @@ export default function Page() {
       if (Date.now() - trFinalToastAtRef.current >= 6000)
         showToast("Teks pada gambar diterjemahkan");
     },
-    [sendTranslateCommand, showToast, acquireTranslateToken],
+    [sendTranslateCommand, showToast, acquireTranslateToken, recordOcrPanelLines],
   );
   // Kuras antrean OCR sesudah run teks selesai (DESAIN §D5): maks 10
   // gambar pertama; sisanya dilewati diam-diam seperti kegagalan OCR
@@ -3296,6 +3581,7 @@ export default function Page() {
       trCollectDocRef.current.delete(tabId);
       trDoneTextsRef.current.delete(tabId);
       trFailedTextsRef.current.delete(tabId);
+      trDocAppliedRef.current.delete(tabId);
       trOcrDoneRef.current.delete(tabId);
       if (trRecollectTimerRef.current !== undefined) {
         window.clearTimeout(trRecollectTimerRef.current);
@@ -3352,6 +3638,10 @@ export default function Page() {
     if (effectiveOn) {
       trOcrPendingRef.current = null;
       trOcrDoneRef.current.delete(tabId);
+      // PANEL HASIL OCR: matikan = tutup panel + buang isinya.
+      if (gsheetRef.current?.mode === "ocr") setGsheet(null);
+      ocrRunRef.current = null;
+      setOcrLines([]);
       setTrOcrEntry(tabId, { enabled: false, suppressed: true });
       sendTranslateCommand(frame, {
         type: "pijar-translate",
@@ -3361,6 +3651,9 @@ export default function Page() {
       showToast("Terjemahan gambar dimatikan");
       return;
     }
+    // PANEL HASIL OCR: run baru = isi lama dibuang (diganti hasil run ini).
+    ocrRunRef.current = null;
+    setOcrLines([]);
     setTrOcrEntry(tabId, { enabled: true, suppressed: false });
     showToast("Menerjemahkan gambar…");
     requestOcrCollect(tabId, frame);
@@ -3471,7 +3764,7 @@ export default function Page() {
   // lewat guard gsearchLatestRef di bawah; fetch yang ditinggal
   // (sheet ditutup) selesai diam-diam tanpa mengubah apa pun.
   useEffect(() => {
-    if (!gsheet || gsheet.state !== "open" || gsheet.mode === "translate")
+    if (!gsheet || gsheet.state !== "open" || gsheet.mode !== "search")
       return;
     const stamp = `${gsheet.query}\0${gsheetKey}`;
     if (gsearchFetchedRef.current === stamp) return;
@@ -3892,6 +4185,22 @@ export default function Page() {
         // sama; penanda stream (trStreamRef) menggantikan akumulasi
         // trAccumRef yang lama.
         let stream = trStreamRef.current.get(senderId);
+        // RELOADFIX (3 Des 2026, Jalur A): stream lama milik dokumen
+        // yang sudah mati (runner lama belum selesai unwinding) TIDAK
+        // BOLEH menelan chunk pertama collect yang sedang ditunggu —
+        // bila requestId cocok dengan trPendingRef, buang stream lama
+        // dan terima chunk ini sebagai stream baru. Balasan yang
+        // requestId-nya tidak cocok dengan pending tetap dibuang
+        // (basi) seperti semula.
+        if (
+          stream &&
+          stream.requestId !== d.requestId &&
+          trPendingRef.current?.tabId === senderId &&
+          trPendingRef.current?.requestId === d.requestId
+        ) {
+          trStreamRef.current.delete(senderId);
+          stream = undefined;
+        }
         if (!stream) {
           // Chunk pertama: hanya bila cocok dengan collect yang sedang
           // ditunggu (requestId) — balasan basi / dokumen lama dibuang.
@@ -3932,7 +4241,19 @@ export default function Page() {
                 showFinalTranslateToast(
                   `Sebagian teks gagal diterjemahkan — ${failedLeft} teks dibiarkan aslinya`,
                 );
-              else showFinalTranslateToast("Halaman diterjemahkan");
+              else if (
+                (trDocAppliedRef.current.get(senderId) ?? 0) > 0
+              )
+                // Recollect dokumen yang sama yang memang sudah
+                // lengkap: suksesnya jujur (sudah diterapkan).
+                showFinalTranslateToast("Halaman diterjemahkan");
+              else
+                // RELOADFIX (3 Des 2026): collect kosong di dokumen
+                // yang BELUM pernah diterapkan bukan bukti selesai —
+                // jangan klaim sukses tanpa satu apply pun.
+                showFinalTranslateToast(
+                  "Belum ada teks yang diterjemahkan di halaman ini",
+                );
             } else if (!pending.retriedEmpty) {
               window.setTimeout(() => {
                 if (!trPageRef.current[senderId]?.enabled) return;
@@ -3958,7 +4279,13 @@ export default function Page() {
           // done0 = jumlah id yang SUDAH diterapkan tab ini (bukan
           // d.done — dulu d.done (= total) dipakai di sini sehingga
           // persen mulai dari 100% lalu melampaui total).
-          const done0 = trPageRef.current[senderId]?.done ?? 0;
+          // RELOADFIX (3 Des 2026): done0 collect dokumen baru = 0
+          // secara sinkron — JANGAN baca trPageRef yang belum ter-flush
+          // dari reset onLoad (racun done0=7881 pasca-reload: progres
+          // mulai dari 100% padahal dokumen baru belum diterjemahkan).
+          const done0 = pending.newDoc
+            ? 0
+            : (trPageRef.current[senderId]?.done ?? 0);
           // Keputusan recollect sesudah runner selesai: collect ulang
           // hanya menerjemahkan teks BARU; berhenti sesudah 2 collect
           // berturut-turut tanpa teks baru (zeroStreak).
@@ -3972,7 +4299,12 @@ export default function Page() {
             if (st.recollect) {
               if ((st.freshSeen ?? 0) === 0) {
                 const streak = (st.zeroStreak ?? 0) + 1;
-                setTrPageEntry(senderId, { done: st.total, total: st.total });
+                // RELOADFIX (3 Des 2026): JANGAN tulis done = total di
+                // sini — recollect tanpa teks baru bukan bukti semua
+                // teks diterapkan (racun yang menampilkan 100%
+                // (7889/7889) + toast sukses palsu pasca-reload).
+                // `done` hanya naik lewat applyUniq; keputusan
+                // berhenti cukup memakai zeroStreak.
                 if (streak < 2) scheduleTrRecollect(senderId, streak);
               } else {
                 scheduleTrRecollect(senderId, 0);
@@ -4645,17 +4977,47 @@ export default function Page() {
         stageTimerRef.current = null;
       }
       const target = resolveAddress(raw);
+      // QUERY ADDRESS BAR -> SHEET INTERNAL (item 1, Des 2026): kata
+      // polos di-resolve ke tab www.google.com/search, tapi Google
+      // lewat relay selalu kena /sorry/ + reCAPTCHA "unusual traffic"
+      // dari IP server — tab pencarian Google tidak pernah menampilkan
+      // hasil. Buka sheet pencarian internal (/api/gsearch: Wikipedia
+      // utama + Bing) di atas tab yang sedang tampil; tab TIDAK
+      // berpindah dan pill kembali ke alamat tab aktif. HARUS di sini
+      // (sebelum dedupe + staged — keduanya mengira ini navigasi tab
+      // biasa). Prefetch sudah menolak target ini (isPrefetchable:
+      // "search results — query still changing"), jadi tidak ada staged
+      // tab Google yang perlu ditangani.
+      if (
+        target.kind === "web" &&
+        target.host === SEARCH_HOST &&
+        target.path.startsWith("/search")
+      ) {
+        const q =
+          new URLSearchParams(target.path.slice("/search".length)).get("q") ??
+          "";
+        const cur = tabsRef.current.find((t) => t.id === activeIdRef.current);
+        addrDraftUserEditedRef.current = false;
+        if (cur) setAddrDraft(displayAddress(cur));
+        openGsheet(q);
+        return;
+      }
       // FIX-ADDRBAR-229: dedupe — bila navigasi ke target yang SAMA masih
       // in-flight (pendingNav segar, < PENDING_NAV_IN_FLIGHT_MS), abaikan
       // submit ulang supaya Go/Enter berulang tidak menaikkan reloadKey
       // lagi dan me-restart first-fetch relay yang lambat dari nol.
-      for (const p of Object.values(pendingNavRef.current)) {
-        if (
-          sameTarget(p, target) &&
-          Date.now() - p.at < PENDING_NAV_IN_FLIGHT_MS
-        ) {
-          return;
-        }
+      // Dedupe HANYA memakai entri tab AKTIF: entri tab LAIN yang masih
+      // segar (mis. tab 1 baru saja kembali ke login lewat Ctrl+Alt+B,
+      // lalu tab 2 menekan Ctrl+Alt+B juga dalam 45 dtk) sempat
+      // menggagalkan navigasi tab aktif secara diam-diam — target yang
+      // sama di tab lain bukan submit ulang tab ini.
+      const ownPending = pendingNavRef.current[activeId];
+      if (
+        ownPending &&
+        sameTarget(ownPending, target) &&
+        Date.now() - ownPending.at < PENDING_NAV_IN_FLIGHT_MS
+      ) {
+        return;
       }
       // Navigasi baru = dokumen baru: cap mode saat ini ke URL-nya.
       // (INSTANT-MOBILE desktopStampRef; diletakkan di sini — tepat
@@ -4801,7 +5163,7 @@ export default function Page() {
         }),
       );
     },
-    [activeId, desktopMode],
+    [activeId, desktopMode, openGsheet],
   );
 
   /** FIX-ADDRBAR-229 (2 Des 2026): submit address bar lewat <form>.
@@ -5032,6 +5394,33 @@ export default function Page() {
   }, []);
   const restoreChrome = useCallback(() => setChromeHidden(false), []);
 
+  /* LAYAR PENUH (menu ⋮): status fullscreen dokumen, disinkronkan dari
+     event fullscreenchange supaya label menu tetap benar bila user
+     keluar lewat Esc / F11 browser. Fullscreen API di documentElement
+     (bukan iframe) — seluruh web yang memenuhi layar. Tidak ada pintasan
+     keyboard baru: menu ini satu-satunya kontrolnya, supaya peta
+     shortcut + blocklist shim tidak berubah. */
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  useEffect(() => {
+    const onFsChange = () =>
+      setIsFullscreen(!!document.fullscreenElement);
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () =>
+      document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      showToast("Layar penuh tidak bisa diaktifkan di sini");
+    }
+    setMenuOpen(false);
+  }, [showToast]);
+
   useEffect(() => {
     if (!chromeHidden) return;
     function onKey(e: KeyboardEvent) {
@@ -5051,6 +5440,7 @@ export default function Page() {
       if (
         gsheetRef.current ||
         shortcutsOpenRef.current ||
+        menuOpenRef.current ||
         vaultOpenRef.current
       )
         return;
@@ -5147,6 +5537,36 @@ export default function Page() {
   // G-01: tab aktif baru saja dikembalikan ke dalam web oleh pemulihan otomatis.
   const wasReturnedToWeb = !!returnedToWeb[activeTab.id];
 
+  /* BUKA-DI-BROWSER DARI IFRAME (Ctrl+Alt+O): shim membuka alamat asli
+     langsung di dalam handler keydown-nya (gestur frame iframe — lihat
+     lib/bridge-shim.ts __shortcutBridge), karena window.open yang
+     dipanggil parent dari handler postMessage berjalan di luar user
+     gesture parent sehingga bisa diblokir browser. Supaya shim tahu URL-nya, parent
+     mengirim {type:"pijar-real-url", url} ke semua iframe setiap kali
+     realUrl berubah (efek di bawah) + ke tiap iframe saat load
+     (notifyRealUrl di onLoad — dokumen baru kehilangan __realUrl shim
+     meski realUrl tidak berubah, mis. reload halaman yang sama).
+     Target origin eksplisit (same-origin, seperti notifyDesktopMode) —
+     hanya iframe relay aplikasi sendiri yang menerima URL ini. */
+  const notifyRealUrl = useCallback(
+    (frame: HTMLIFrameElement | null) => {
+      try {
+        frame?.contentWindow?.postMessage(
+          { type: "pijar-real-url", url: realUrl },
+          window.location.origin,
+        );
+      } catch {
+        // postMessage to the same-origin iframe does not throw usefully.
+      }
+    },
+    [realUrl],
+  );
+  useEffect(() => {
+    for (const frame of Object.values(iframeRefs.current)) {
+      notifyRealUrl(frame);
+    }
+  }, [realUrl, notifyRealUrl]);
+
   /** INSTANT-PAINT: skeleton tampil selama kunci load tab aktif belum
    *  terkonfirmasi siap (lihat checkContentReady). */
   const activeLoadKey = `${activeTab.id}:${activeTab.reloadKey}`;
@@ -5180,7 +5600,7 @@ export default function Page() {
      Combo: huruf kecil "n/r/d/t/g/h/c/o/b/l/p/w/m" (Ctrl+Alt+<huruf>),
      "vault" (Ctrl+Shift+F dari shim — listener parent-nya sendiri yang
      menangani bila fokus di parent), "esc" (rantai prioritas §4.3 peta:
-     sheet → panel pintasan → vault → tampilkan Chrome). */
+     sheet → panel pintasan → menu → vault → tampilkan Chrome). */
   const runShortcut = (combo: string): boolean => {
     if (combo === "esc") {
       if (gsheet) {
@@ -5189,6 +5609,14 @@ export default function Page() {
       }
       if (shortcutsOpen) {
         setShortcutsOpen(false);
+        return true;
+      }
+      // Menu utama TIDAK ada di rantai ini sebelumnya — Esc saat menu
+      // terbuka jadi no-op (tes live 3 Des 20:22-20:47). Menu menutup
+      // di sini, sebelum vault / tampilkan Chrome (menu dan vault
+      // tidak pernah terbuka bersamaan: membuka vault menutup menu).
+      if (menuOpen) {
+        setMenuOpen(false);
         return true;
       }
       if (vaultOpen) {
@@ -5246,7 +5674,7 @@ export default function Page() {
 
   return (
     <div
-      className={`chrome${chromeHidden ? " chrome-hidden" : ""}${desktopMode ? " desktop-scaled" : ""}`}
+      className={`chrome${chromeHidden ? " chrome-hidden" : ""}${desktopMode ? " desktop-scaled" : ""}${menuOpen ? " menu-open" : ""}`}
     >
       <div className="toolbar">
         <button
@@ -5450,6 +5878,7 @@ export default function Page() {
           type="button"
           aria-label="Menu"
           title="Menu"
+          data-testid="menu-toggle"
           onClick={() => setMenuOpen((v) => !v)}
         >
           <IconDots />
@@ -5521,6 +5950,7 @@ export default function Page() {
                     recordPrefetchEvent("ready", tab.src);
                   }
                   notifyDesktopMode(frame);
+                  notifyRealUrl(frame);
                   // TERJEMAH HALAMAN: shim hidup per-dokumen — dokumen
                   // baru (navigasi penuh / reload) kehilangan status
                   // terjemah. Bila tab ini masih terjemah-aktif, kumpulkan
@@ -5825,6 +6255,21 @@ export default function Page() {
               <IconExpand /> Sembunyikan tampilan Chrome
               <span className="fv-menu-hint">Ctrl+Alt+H</span>
             </button>
+            <button
+              className="menu-item"
+              type="button"
+              aria-pressed={isFullscreen}
+              data-testid="fullscreen-toggle"
+              onClick={toggleFullscreen}
+            >
+              <IconExpand /> Layar penuh
+              <span
+                className={`menu-check${isFullscreen ? " checked" : ""}`}
+                aria-hidden="true"
+              >
+                {isFullscreen ? "✓" : ""}
+              </span>
+            </button>
             {/* SHORTCUT-MAP: awal — item menu "Pintasan keyboard": membuka
                 panel daftar lengkap semua shortcut (ditutup dengan Esc /
                 tombol Tutup di panel). */}
@@ -5982,7 +6427,11 @@ export default function Page() {
           data-testid="gsel-sheet"
           role="dialog"
           aria-label={
-            gsheet.mode === "translate" ? "Terjemahan" : "Hasil penelusuran"
+            gsheet.mode === "translate"
+              ? "Terjemahan"
+              : gsheet.mode === "ocr"
+                ? "Hasil OCR"
+                : "Hasil penelusuran"
           }
         >
           <span className="gsheet-grip" aria-hidden="true" />
@@ -5996,7 +6445,11 @@ export default function Page() {
             }
           >
             <span className="gsel-g gsel-g-lg" aria-hidden="true">
-              {gsheet.mode === "translate" ? "A" : "G"}
+              {gsheet.mode === "translate"
+                ? "A"
+                : gsheet.mode === "ocr"
+                  ? "OCR"
+                  : "G"}
             </span>
             <span className="gsheet-query" title={gsheet.query}>
               {gsheet.query}
@@ -6055,10 +6508,17 @@ export default function Page() {
               }
             >
               Ketuk untuk melihat{" "}
-              {gsheet.mode === "translate" ? "terjemahan" : "hasil penelusuran"}
+              {gsheet.mode === "translate"
+                ? "terjemahan"
+                : gsheet.mode === "ocr"
+                  ? "hasil OCR"
+                  : "hasil penelusuran"}
             </button>
           ) : gsheet.mode === "translate" ? (
-            <div className="gsheet-body" data-testid="gsel-translate-body">
+            <div
+              className="gsheet-body gsheet-body-clear"
+              data-testid="gsel-translate-body"
+            >
               {(!tsel || tsel.status === "loading") && (
                 <div
                   className="gsheet-results"
@@ -6119,7 +6579,7 @@ export default function Page() {
               )}
               {tsel && tsel.status === "error" && (
                 <div
-                  className="gsheet-blocked"
+                  className="gsheet-blocked gsheet-blocked-clear"
                   data-testid="gsel-translate-error"
                 >
                   <div className="gsheet-blocked-title">Terjemahan gagal</div>
@@ -6137,6 +6597,61 @@ export default function Page() {
                     </button>
                   </div>
                 </div>
+              )}
+            </div>
+          ) : gsheet.mode === "ocr" ? (
+            /* PANEL HASIL OCR (item 5): daftar baris OCR (teks asli +
+               terjemahan bila ada) + tombol salin. Badan memakai
+               .gsheet-body-clear yang sama seperti popup terjemahan
+               (semi-transparan + blur, bukan putih solid). */
+            <div
+              className="gsheet-body gsheet-body-clear"
+              data-testid="gsel-ocr-body"
+            >
+              {ocrLines.length === 0 ? (
+                <div
+                  className="gsheet-blocked gsheet-blocked-clear"
+                  data-testid="gsel-ocr-empty"
+                >
+                  <div className="gsheet-blocked-title">
+                    Tidak ada teks terdeteksi
+                  </div>
+                  <p>Tidak ada teks yang bisa dibaca dari gambar di halaman ini.</p>
+                </div>
+              ) : (
+                <>
+                  <div
+                    className="gsheet-results"
+                    data-testid="gsel-ocr-results"
+                  >
+                    {ocrLines.map((l, i) => (
+                      <div
+                        key={`${l.original}-${i}`}
+                        className="gsheet-ocr-line"
+                        data-testid="gsel-ocr-line"
+                      >
+                        <span className="gsheet-ocr-original">
+                          {l.original}
+                        </span>
+                        {l.translated ? (
+                          <span className="gsheet-ocr-translated">
+                            {l.translated}
+                          </span>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="gsheet-ocr-actions">
+                    <button
+                      type="button"
+                      className="gsheet-tr-copy"
+                      data-testid="gsel-ocr-copy"
+                      onClick={copyOcrResults}
+                    >
+                      Salin teks OCR
+                    </button>
+                  </div>
+                </>
               )}
             </div>
           ) : (

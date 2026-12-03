@@ -52,6 +52,17 @@ body {
     border-bottom-width 0.28s ease;
 }
 
+/* Menu utama terbuka: toolbar naik di atas .overlay (z-index 40) supaya
+   tombol Menu tetap jadi target klik dan bisa menutup menu — sebelumnya
+   overlay fixed inset:0 menutupi toolbar (z-index 20) sehingga tombol
+   Menu "covered" (tes live 3 Des 20:22-20:47; klik mendarat di overlay).
+   Panel menu mulai di bawah toolbar (padding overlay 72px), jadi tidak
+   ada tumpang tindih visual. Hanya saat menu terbuka; switcher / panel
+   pintasan tidak berubah. */
+.menu-open .toolbar {
+  z-index: 45;
+}
+
 /* ---------- Chrome hidden: toolbar collapses, content goes fullscreen ---------- */
 .chrome-hidden .toolbar {
   transform: translateY(-12px);
@@ -700,17 +711,27 @@ body {
 }
 .copied-toast {
   position: fixed;
-  left: 50%;
-  bottom: 28px;
-  transform: translateX(-50%);
-  background: #e8eaed;
+  right: 20px;
+  bottom: 20px;
+  /* TOAST-SAMAR (3 Des 2026, permintaan user 20:26 WIB): toast progres
+     "Menerjemahkan... 49% (3865/7885)" menutupi teks halaman (foto
+     layar laptop). Kini semi-transparan + blur senada mode "Samar"
+     vault (rgba .55 + blur 8px), digeser ke sudut kanan bawah dan
+     diperkecil — tetap TERBACA (teks #202124, font 600, blur
+     meratakan latar di belakangnya), tapi tidak mendominasi atau
+     menutupi isi halaman. BUKAN dihilangkan: progres tetap terlihat. */
+  background: rgba(255, 255, 255, 0.55);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(0, 0, 0, 0.08);
   color: #202124;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
-  padding: 8px 16px;
+  padding: 7px 14px;
   border-radius: 999px;
   z-index: 60;
-  box-shadow: 0 4px 16px #00000088;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  max-width: calc(100vw - 40px);
 }
 
 /* ---------- Google selection-search (Des 2026, video referensi user):
@@ -905,6 +926,46 @@ body {
   min-height: 0;
   overflow-y: auto;
   background: #fff;
+}
+/* ITEM 4 (Des 2026): badan popup Terjemahan seleksi (dan panel hasil
+   OCR) HARUS semi-transparan + blur seperti menu — root cause tes live
+   "putih solid": .gsheet-body di atas (#fff) menutupi seluruh isi sheet
+   sehingga latar rgba + blur .gsheet tidak pernah terlihat. Varian ini
+   hanya dipakai mode "translate" + "ocr"; badan mode "search" tetap
+   putih seperti sebelumnya (jangan ubah yang sudah bagus). */
+.gsheet-body-clear {
+  background: transparent;
+}
+.gsheet-blocked-clear {
+  background: rgba(255, 255, 255, 0.55);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+/* PANEL HASIL OCR (item 5, Des 2026): satu baris OCR = teks asli
+   (gelap, tebal) + terjemahan di bawahnya (abu-abu). Tombol salin
+   di bawah daftar, memakai gaya .gsheet-tr-copy yang sudah ada. */
+.gsheet-ocr-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #e8eaed;
+}
+.gsheet-ocr-original {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #202124;
+}
+.gsheet-ocr-translated {
+  font-size: 13px;
+  line-height: 1.45;
+  color: #5f6368;
+}
+.gsheet-ocr-actions {
+  display: flex;
+  justify-content: flex-start;
+  padding: 12px 16px 16px;
 }
 .gsheet-results {
   display: flex;
@@ -1156,7 +1217,16 @@ body {
    pola .overlay/.panel/.gsheet. ITEM 7 (Des 2026): modal DEFAULT kini
    semi-transparan putih + blur (senada popup pratinjau); mode "Samar"
    membuatnya LEBIH transparan lagi (0.55 + blur 8px) supaya toggle
-   tetap bermakna — teks tetap kontras penuh di kedua mode. */
+   tetap bermakna — teks tetap kontras penuh di kedua mode.
+   PERBAIKAN TRANSPARANSI (3 Des 2026, item 6): tes live menemukan popup
+   PUTIH SOLID — root cause: build live (f9d168d8) TIDAK memuat globals.css
+   ITEM 7, jadi yang tayang masih #ffffff opak ("dulu #ffffff opak"); dan
+   0.78 di atas halaman login yang putih tetap terbaca solid karena
+   blur halaman putih tidak terlihat. Default diturunkan ke 0.70 +
+   blur 8px supaya rembesan halaman (header biru Pijar + overlay gelap)
+   benar-benar terlihat, dan kartu file yang dulu opak (#f8f9fa) dibuat
+   semi-transparan supaya tidak jadi lempengan solid di dalam modal.
+   Samar (0.55) TIDAK diubah — tetap lebih tembus pandang dari default. */
 .fv-backdrop {
   position: fixed;
   inset: 0;
@@ -1172,10 +1242,15 @@ body {
   width: min(560px, 100%);
   max-height: 80dvh;
   overflow: auto;
-  /* ITEM 7: default semi-transparan + blur (dulu #ffffff opak). */
-  background: rgba(255, 255, 255, 0.78);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  /* PERBAIKAN TRANSPARANSI (item 6, 3 Des 2026): default 0.70 + blur 8px
+     (dulu 0.78 + blur 6px — di atas halaman login yang putih, 0.78
+     tetap terbaca PUTIH SOLID karena blur halaman putih tidak terlihat;
+     0.70 + blur 8px membuat rembesan halaman + overlay gelap terlihat,
+     senada menu/sheet tapi tegas transparan). Samar 0.55 tetap di bawah
+     default, jadi toggle tetap bermakna. */
+  background: rgba(255, 255, 255, 0.70);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border: 1px solid #dadce0;
   border-radius: 12px;
   box-shadow: 0 12px 32px #0000002e;
@@ -1188,8 +1263,9 @@ body {
   animation: panel-in 0.22s ease;
 }
 .fv-modal-samar {
-  /* ITEM 7: Samar ON = LEBIH transparan dari default 0.78 (dulu inilah
-     satu-satunya mode transparan) — toggle tetap terlihat bedanya. */
+  /* ITEM 7: Samar ON = LEBIH transparan dari default 0.70 (dulu inilah
+     satu-satunya mode transparan) — toggle tetap terlihat bedanya.
+     TIDAK DIUBAH oleh perbaikan item 6 (tetap 0.55 + blur 8px). */
   background: rgba(255, 255, 255, 0.55);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -1375,7 +1451,11 @@ body {
   flex-direction: column;
   border: 1px solid #e8eaed;
   border-radius: 12px;
-  background: #f8f9fa;
+  /* PERBAIKAN TRANSPARANSI (item 6): kartu dulu #f8f9fa OPAK — saat ada
+     file, grid kartu jadi lempengan solid yang menutupi modal. Dibuat
+     semi-transparan supaya transparansi modal tetap terbaca di celah
+     kartu; isi kartu (nama file, meta, tombol Hapus) tetap jelas. */
+  background: rgba(248, 249, 250, 0.85);
   overflow: hidden;
 }
 .fv-card-main {
@@ -1397,14 +1477,14 @@ body {
   touch-action: manipulation;
 }
 .fv-card-main:hover {
-  background: #f1f3f4;
+  background: rgba(241, 243, 244, 0.85);
 }
 .fv-thumb {
   display: block;
   width: 100%;
   height: 110px;
   object-fit: cover;
-  background: #e8eaed;
+  background: rgba(232, 234, 237, 0.85);
 }
 .fv-thumb-placeholder {
   display: flex;
@@ -1413,7 +1493,7 @@ body {
   width: 100%;
   height: 110px;
   padding: 8px;
-  background: #e8eaed;
+  background: rgba(232, 234, 237, 0.85);
   color: #5f6368;
   font-size: 12px;
   text-align: center;
@@ -1424,7 +1504,7 @@ body {
   justify-content: center;
   width: 100%;
   height: 110px;
-  background: #e8eaed;
+  background: rgba(232, 234, 237, 0.85);
   color: #5f6368;
 }
 .fv-file-icon {

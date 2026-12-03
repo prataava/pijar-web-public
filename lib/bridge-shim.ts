@@ -537,6 +537,11 @@ if(__desktopMode){
     }catch(e){}
   }catch(e){}
 }
+/* Alamat asli tab aktif, dikirim parent lewat postMessage
+   {type:"pijar-real-url", url} (lihat app/page.tsx) — dipakai Ctrl+Alt+O
+   di bawah. Disimpan per-dokumen; dokumen baru (reload/navigasi) mendapat
+   kiriman ulang dari parent saat load + setiap realUrl berubah. */
+var __realUrl = "";
 /* The parent also re-sends the mode on every iframe load; remember it for
    later SPA navigations inside this iframe (same tab -> same sessionStorage). */
 try{
@@ -546,7 +551,14 @@ try{
          page is same-origin, so without this check ANY /web/ site could
          flip sessionStorage __pijar_desktop for this tab. */
       if(!e || e.origin !== window.location.origin) return;
-      if(!e.data || e.data.type !== "pijar-desktop-mode") return;
+      if(!e.data) return;
+      /* Alamat asli tab aktif (untuk Ctrl+Alt+O): hanya string, hanya
+         dari origin sendiri (cek di atas). */
+      if(e.data.type === "pijar-real-url"){
+        try{ if(typeof e.data.url === "string") __realUrl = e.data.url; }catch(err){}
+        return;
+      }
+      if(e.data.type !== "pijar-desktop-mode") return;
       try{ window.sessionStorage.setItem("__pijar_desktop", e.data.desktop ? "1" : "0"); }catch(err){}
     }catch(err){}
   });
@@ -822,7 +834,12 @@ try{
      postMessage {type:"pijar-shortcut", combo:"<huruf>|vault|esc"} ke
      parent, yang memicu handler yang sama seperti shortcut parent
      (runShortcut di app/page.tsx). HANYA kombinasi terdaftar yang
-     diteruskan — tombol lain tidak pernah dikirim.
+     diteruskan — tombol lain tidak pernah dikirim. PENGECUALIAN: "o"
+     (buka di browser) dibuka LANGSUNG di sini dengan window.open bila
+     parent sudah mengirim __realUrl — window.open dari handler
+     postMessage parent berjalan di luar user gesture parent sehingga
+     bisa diblokir browser; lihat cabang "o" di __shortcutBridge
+     di bawah.
      PAKSA-DARI-INPUT (Des 2026, TEMUAN 1): kombinasi TERDAFTAR
      diteruskan JUGA saat fokus di input/textarea/select/
      contentEditable — guard editable yang lama sengaja dilepas DI
@@ -856,6 +873,15 @@ try{
      untuk kombinasi ini, dan halaman harus tetap menerima tombol lain
      apa adanya. */
   var __shortcutCombos = {n:1,r:1,d:1,t:1,g:1,h:1,c:1,o:1,b:1,l:1,p:1,w:1,m:1};
+  /* Native window.open, ditangkap SEBELUM §6b di bawah menggantinya
+     dengan override tab-in-web: Ctrl+Alt+O ("buka di browser") harus
+     membuka tab browser ASLI, bukan tab in-web. window.open masih
+     native di titik ini (override §6b dipasang belakangan); skrip
+     halaman baru jalan sesudah seluruh shim, jadi tidak bisa
+     mendahului capture ini. Dipanggil dengan .call(window, ...)
+     karena pemanggilan langsung (strict mode) akan melempar
+     "Illegal invocation". */
+  var __nativeWindowOpen = window.open;
   var __shortcutBridge = function(e){
     try{
       if(e.repeat) return;
@@ -865,6 +891,32 @@ try{
       var isWeb = e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && !!__shortcutCombos[k];
       if(!isEsc && !isVault && !isWeb) return;
       var combo = isEsc ? "esc" : (isVault ? "vault" : k);
+      /* Ctrl+Alt+O ("buka di browser") DIBUKA DI SINI, di dalam handler
+         keydown ini — bukan diteruskan ke parent. Alasannya: window.open
+         yang dipanggil parent dari handler postMessage berjalan di luar
+         user gesture (aktivasi transient milik frame iframe, bukan frame
+         parent), sehingga Chrome bisa memblokirnya dan tab baru tidak
+         terbuka (temuan tes live 3 Des 20:22-20:47). Di sini keydown-nya
+         sendiri adalah user gesture frame ini, jadi window.open
+         diizinkan. URL-nya = __realUrl kiriman parent (di atas); bila
+         belum ada (dokumen baru sebelum kiriman pertama), combo tetap
+         diteruskan ke parent sebagai fallback seperti dulu. PENTING:
+         pakai __nativeWindowOpen (ditangkap di atas), BUKAN window.open
+         — §6b di bawah meng-override window.open menjadi tab in-web,
+         jadi panggilan biasa justru membuka tab in-web, bukan tab
+         browser. window.open dengan "noopener" SELALU mengembalikan
+         null (bukan tanda diblokir!), jadi JANGAN jadikan nilai balik
+         sebagai penanda sukses — sesudah open di sini, combo TIDAK
+         diteruskan ke parent (meneruskan juga akan membuka popup kedua
+         di browser yang mengizinkan open dari message handler).
+         Perilaku SAMA (membuka alamat asli tab aktif di tab browser
+         baru); hanya konteks eksekusinya yang pindah ke gestur.
+         Blocklist / logika proctoring TIDAK disentuh: "o" memang tidak
+         ada di daftar blokir, dan tetap tidak ditambahkan. */
+      if(combo === "o" && __realUrl){
+        try{ __nativeWindowOpen.call(window, __realUrl, "_blank", "noopener"); }catch(err){}
+        return;
+      }
       try{ window.parent.postMessage({type:"pijar-shortcut", combo: combo}, window.location.origin); }catch(err){}
     }catch(err){}
   };
@@ -2518,12 +2570,124 @@ try{
       }
     }catch(e){}
   }
+  /* RUMUS (item 2, Des 2026): lindungi rumus kimia dari mesin
+     terjemah. Akar kerusakan (Wikipedia Photosynthesis): persamaan
+     "6CO2 + 6H2O -> ..." dirender "6CO<sub>2</sub> + 6H<sub>2</sub>O"
+     — <sub> memecah rumus jadi node-node "6CO", "2", " + 6H", "O"
+     yang dikirim ke MT sebagai kata lepas: "CO" -> "BERSAMA"
+     (awalan co-), "6H" -> "6 jam" (H = hour), "O" -> "HAI" —
+     hasilnya "6 BERSAMA 2" / "jam 2 HAI". Tiga lapis di file ini
+     (lapis server ada di app/api/translate/route.ts, lapis runner
+     di app/page.tsx — ketiganya HARUS memakai aturan yang sama;
+     bila satu diubah, ubah yang lain):
+     (a) __trSkip: isi <sub>/<sup>/<math>/<code>/... tidak dikumpul;
+     (b) __trFormulaNode: node yang SELURUHNYA rumus, atau simbol
+     unsur di dalam konteks rumus, tidak dikumpul.
+     Aturan "seluruhnya rumus": sesudah spasi/angka (termasuk
+     subscript unicode)/operator rumus dibuang, sisa HARUS tersusun
+     dari simbol unsur tabel periodik — BUKAN sekadar huruf besar
+     ("HELLO" gagal: E/L bukan unsur; "DNA" gagal: D bukan unsur;
+     "Photosynthesis" gagal: huruf kecil). Lalu salah satu: ada
+     angka ("CO2", "6CO", "H2SO4"), ada simbol 2-huruf ("NaCl"),
+     atau tepat 2 simbol 1-huruf ("CO", "NO"). "SUN"/"WIN" (3 simbol
+     tanpa angka) TIDAK ikut — kata Inggris itu lebih mungkin.
+     Konsekuensi salah positif dibatasi: teks yang dilewati hanya
+     "dibiarkan Inggris", tidak pernah dirusak. */
+  var __TR_ELEMENT_SYMS = "He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca|Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|Ge|As|Se|Br|Kr|Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|Tb|Dy|Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|Np|Pu|Am|Cm|Bk|Cf|Es|Fm|Md|No|Lr|Rf|Db|Sg|Bh|Hs|Mt|Ds|Rg|Cn|Nh|Fl|Mc|Lv|Ts|Og|H|B|C|N|O|F|P|S|K|V|Y|I|W|U";
+  var __trElemSeqRe = null;
+  var __trElemGRe = null;
+  try{ __trElemSeqRe = new RegExp("^(?:" + __TR_ELEMENT_SYMS + ")+$"); }catch(e){}
+  try{ __trElemGRe = new RegExp("(?:" + __TR_ELEMENT_SYMS + ")", "g"); }catch(e){}
+  function __trFormulaInfo(s){
+    try{
+      var t = (s || "").trim();
+      if(!t) return null;
+      if(!/[A-Za-z]/.test(t)) return null; /* angka saja bukan rumus */
+      if(!__trElemSeqRe || !__trElemGRe) return null;
+      var rest = t.replace(/[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079\u207A\u207B\s+\-−→⇌=·•().,/:^]+/g, "");
+      if(!rest) return null;
+      if(!__trElemSeqRe.test(rest)) return null;
+      var syms = rest.match(__trElemGRe) || [];
+      if(syms.join("") !== rest) return null; /* parse tidak utuh */
+      var hasTwoLetter = false;
+      for(var i = 0; i < syms.length; i++) if(syms[i].length === 2){ hasTwoLetter = true; break; }
+      return { symbols: syms.length, hasDigit: /[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079]/.test(t), hasTwoLetter: hasTwoLetter };
+    }catch(e){ return null; }
+  }
+  function __trIsFormulaText(s){
+    try{
+      var info = __trFormulaInfo(s);
+      if(!info) return false;
+      if(info.hasDigit) return true;
+      if(info.hasTwoLetter) return true;
+      if(info.symbols === 2) return true; /* "CO", "NO" — bukan kata */
+      return false;
+    }catch(e){ return false; }
+  }
+  /* Konteks rumus: node di dalam <sub>/<sup>/<math>, atau parent
+     yang sama punya anak <sub>/<sup>/<math> (pecahan "6CO" +
+     <sub>2</sub> serumah). Hanya dicek parent langsung (children,
+     murah) — querySelector ke atas akan memindai seluruh subtree
+     tiap node dan melambatkan collect halaman besar. */
+  function __trInFormulaContext(node){
+    try{
+      var el = node.parentElement;
+      var depth = 0;
+      while(el && depth < 8){
+        var tn = "";
+        try{ tn = (el.tagName || "").toUpperCase(); }catch(e){}
+        if(tn === "SUB" || tn === "SUP" || tn === "MATH") return true;
+        if(depth === 0){
+          try{
+            var ch = el.children;
+            for(var i = 0; i < ch.length; i++){
+              var ct = "";
+              try{ ct = (ch[i].tagName || "").toUpperCase(); }catch(e){}
+              if(ct === "SUB" || ct === "SUP" || ct === "MATH") return true;
+            }
+          }catch(e){}
+        }
+        el = el.parentElement;
+        depth++;
+      }
+    }catch(e){}
+    return false;
+  }
+  /* true = node ini rumus / pecahan rumus — jangan dikumpulkan.
+     (a) seluruh node berupa rumus; (b) node hanya simbol unsur DAN
+     berada dalam konteks rumus ("O", "H", "C" di sebelah <sub>). */
+  function __trFormulaNode(node, val){
+    try{
+      if(__trIsFormulaText(val)) return true;
+      if(__trFormulaInfo(val) && __trInFormulaContext(node)) return true;
+      return false;
+    }catch(e){ return false; }
+  }
   function __trSkip(node){
     try{
       var el = node.parentElement;
       while(el){
-        var tn = el.tagName;
+        /* tagName elemen SVG memakai kapitalisasi campuran ("clipPath",
+           "text") — normalisasi supaya perbandingan di bawah berlaku
+           untuk HTML maupun SVG. */
+        var tn = "";
+        try{ tn = (el.tagName || "").toUpperCase(); }catch(e){}
         if(tn === "SCRIPT" || tn === "STYLE" || tn === "NOSCRIPT" || tn === "TEXTAREA") return true;
+        /* RUMUS (item 2, Des 2026): isi <sub>/<sup>/<math> adalah
+           bagian rumus (angka subscript, muatan, ...), bukan kata —
+           jangan dikumpulkan ("2" di <sub> aman sendiri, tapi
+           pecahan saudaranya "6CO" ikut rusak bila diterjemahkan;
+           lihat __trFormulaNode). <code>/<var>/<kbd>/<samp> berisi
+           kode/identifier — menerjemahkannya merusak arti yang sama
+           seperti rumus. <defs>/<clipPath>/<mask>/<pattern> SVG
+           tidak dirender. */
+        if(tn === "SUB" || tn === "SUP" || tn === "MATH" || tn === "CODE" || tn === "VAR" || tn === "KBD" || tn === "SAMP" || tn === "DEFS" || tn === "CLIPPATH" || tn === "MASK" || tn === "PATTERN") return true;
+        /* Label diagram SVG dengan textLength: panjang render DIPAKSA
+           persis — terjemahan (panjang kata beda) pasti terdistorsi;
+           biarkan Inggris utuh (item 2). */
+        try{
+          if(tn === "TEXT" && el.getAttribute && el.getAttribute("textLength") !== null) return true;
+        }catch(e){}
         try{ if(el.isContentEditable) return true; }catch(e){}
         /* Overlay OCR (§12b): teks terjemahan di dalam div overlay
            BUKAN teks halaman — jangan dikumpulkan/diterjemahkan ulang
@@ -2615,7 +2779,7 @@ try{
         __trWalkDeep(root, prefix, function(node, pfx){
           try{
             var val = node.nodeValue || "";
-            if(val.trim() && !__trSkip(node) && __trVisible(node)){
+            if(val.trim() && !__trSkip(node) && !__trFormulaNode(node, val) && __trVisible(node)){
               var orig = "";
               try{ orig = __trOriginal.get(node) || ""; }catch(e){}
               var id = __trNodeId(node, pfx);
@@ -3422,7 +3586,7 @@ try{
                         var next2 = __trWrap(val, known);
                         if(val !== next2) node.nodeValue = next2;
                       }
-                    } else if(__trVisible(node)){
+                    } else if(__trVisible(node) && !__trFormulaNode(node, val)){
                       /* Teks baru yang belum pernah diterjemahkan:
                          antrekan untuk collect susulan (maks 1 kirim
                          per teks per 10 dtk supaya tidak membanjiri). */

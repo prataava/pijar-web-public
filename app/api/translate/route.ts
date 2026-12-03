@@ -257,6 +257,46 @@ function decodeHtmlEntities(s: string): string {
  * MyMemory (yang tidak mendeteksi bahasa) merusak label Indonesia
  * pendek yang lolos: "Ubah Alamat Email" -> "Alamat Email",
  * "Email" -> "Surel". */
+/* ---------- backstop rumus (ITEM 2, Des 2026) ----------
+ * Mesin terjemah merusak rumus kimia telanjang: "CO" -> "BERSAMA",
+ * "6H" -> "6 jam", "O" -> "HAI" (lihat lib/bridge-shim.ts
+ * __trIsFormulaText — aturan yang SAMA; bila satu diubah, ubah yang
+ * lain). Teks yang SELURUHNYA rumus dikembalikan apa adanya tanpa
+ * memanggil mesin. Ini menutup semua jalur yang langsung memanggil
+ * route ini: terjemah halaman (bila ada rumus lolos dari shim),
+ * terjemah seleksi, dan baris OCR. Teks biasa tidak kena: sesudah
+ * spasi/angka/operator dibuang, sisa harus tersusun dari simbol
+ * unsur tabel periodik ("HELLO"/"DNA"/"Photosynthesis" gagal),
+ * lalu harus ada angka ("CO2", "H2SO4"), simbol 2-huruf ("NaCl"),
+ * atau tepat 2 simbol 1-huruf ("CO"). */
+const ELEMENT_SYMBOLS =
+  "He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca|Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|Ge|As|Se|Br|Kr|Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|Tb|Dy|Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|Np|Pu|Am|Cm|Bk|Cf|Es|Fm|Md|No|Lr|Rf|Db|Sg|Bh|Hs|Mt|Ds|Rg|Cn|Nh|Fl|Mc|Lv|Ts|Og|H|B|C|N|O|F|P|S|K|V|Y|I|W|U";
+const ELEMENT_SEQ_RE = new RegExp(`^(?:${ELEMENT_SYMBOLS})+$`);
+const ELEMENT_GLOBAL_RE = new RegExp(`(?:${ELEMENT_SYMBOLS})`, "g");
+const FORMULA_STRIP_RE =
+  /[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079\u207A\u207B\s+\-−→⇌=·•().,/:^]+/g;
+const FORMULA_DIGIT_RE = /[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079]/;
+function formulaInfo(
+  text: string,
+): { symbols: number; hasDigit: boolean; hasTwoLetter: boolean } | null {
+  const t = text.trim();
+  if (!t || !/[A-Za-z]/.test(t)) return null;
+  const rest = t.replace(FORMULA_STRIP_RE, "");
+  if (!rest || !ELEMENT_SEQ_RE.test(rest)) return null;
+  const syms = rest.match(ELEMENT_GLOBAL_RE);
+  if (!syms || syms.join("") !== rest) return null;
+  return {
+    symbols: syms.length,
+    hasDigit: FORMULA_DIGIT_RE.test(t),
+    hasTwoLetter: syms.some((s) => s.length === 2),
+  };
+}
+/** Teks yang seluruhnya rumus kimia — kembalikan apa adanya. */
+function isFormulaText(text: string): boolean {
+  const info = formulaInfo(text);
+  if (!info) return false;
+  return info.hasDigit || info.hasTwoLetter || info.symbols === 2;
+}
 const ID_FUNCTION_WORDS = new Set([
   "yang", "dan", "di", "ke", "dari", "adalah", "silakan", "untuk",
   "dengan", "ini", "itu", "saya", "kami", "kita", "mereka", "dia",
@@ -529,6 +569,29 @@ async function translateOne(
       failed: cached.failed,
       skipped: cached.skipped,
       engine: cached.failed ? null : cached.source,
+    };
+  }
+  // Backstop rumus (ITEM 2): teks yang seluruhnya rumus kimia
+  // (CO2, H2O, 6CO2, H2SO4, C6H12O6, ...) dikembalikan apa adanya
+  // tanpa memanggil mesin — MT merusak rumus telanjang ("CO" ->
+  // "BERSAMA", "6H" -> "6 jam"). Di-cache supaya pengulangan tidak
+  // mengulang pemeriksaan.
+  if (isFormulaText(text)) {
+    const value: CacheValue = {
+      translated: text,
+      sourceLang: "",
+      failed: false,
+      skipped: true,
+      source: "google-gtx",
+    };
+    cacheSet(key, value);
+    return {
+      original: text,
+      translated: text,
+      sourceLang: "",
+      failed: false,
+      skipped: true,
+      engine: "google-gtx",
     };
   }
   // Heuristik lokal dulu: teks Indonesia dilewati tanpa upstream.
