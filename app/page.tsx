@@ -894,6 +894,14 @@ export default function Page() {
   // aktif (streaming collect §D7/§13): chunk collect susulan masuk
   // belakang antrean, follow-up observer (more:true) masuk depan.
   const trQueueRef = useRef(new Map<string, { id: string; text: string }[]>());
+  // FIX5 (b): jumlah teks BARU (observer more:true) yang masuk antrean
+  // runner yang sedang jalan, per tab — teks-teks ini BELUM termasuk
+  // dalam `total` runner itu (collect-nya sudah lewat), jadi total run
+  // harus ikut tumbuh sebesar ini saat antrean dikuras. Tanpa ini
+  // `done` bisa melampaui `total` (live: 12649/7881). Direset di
+  // finally runner (sisa yang tidak terkuras ikut collect berikutnya
+  // dengan total baru, jadi tidak boleh terbawa).
+  const trQueueExtraRef = useRef(new Map<string, number>());
   // Runner terjemah halaman yang sedang aktif per tab (satu runner
   // per tab; chunk/follow-up yang datang saat runner aktif masuk
   // antrean, bukan runner baru).
@@ -1552,14 +1560,50 @@ export default function Page() {
   // sticky (DESAIN §D6.2): toast progres selama run terjemah — tanpa
   // timer 1.800 ms, hanya hilang saat showToast lain dipanggil atau
   // hideToast eksplisit. Toast final memakai mode normal.
-  const showToast = useCallback((msg: string, opts?: { sticky?: boolean }) => {
-    setToast(msg);
-    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-    toastTimer.current = null;
-    if (!opts?.sticky) {
-      toastTimer.current = window.setTimeout(() => setToast(null), 1800);
-    }
-  }, []);
+  // FIX5 (c): durationMs — toast AKHIR terjemah halaman memakai 6.000 ms
+  // (lihat showFinalTranslateToast); default tetap 1.800 ms.
+  const showToast = useCallback(
+    (msg: string, opts?: { sticky?: boolean; durationMs?: number }) => {
+      setToast(msg);
+      if (toastTimer.current !== null)
+        window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+      if (!opts?.sticky) {
+        toastTimer.current = window.setTimeout(
+          () => setToast(null),
+          opts?.durationMs ?? 1800,
+        );
+      }
+    },
+    [],
+  );
+  // FIX5 (c): stempel toast akhir terjemah halaman terakhir — dipakai
+  // runOcrTranslate supaya toast OCR tidak menimpa toast sukses halaman
+  // sesaat sesudah run selesai.
+  const trFinalToastAtRef = useRef<number>(0);
+  // FIX5 (c): toast AKHIR terjemah halaman (sukses/sebagian/gagal).
+  // Dulu durasi 1.800 ms — pemeriksaan berkala live tidak pernah
+  // menangkapnya (toast progres sticky hilang, toast sukses sudah
+  // lewat). Sekarang tampil min. 6 dtk + TERCATAT di
+  // window.__pijarTrFinalToast ( [{msg, at}] ) supaya kemunculannya
+  // bisa dibuktikan tanpa polling DOM.
+  const showFinalTranslateToast = useCallback(
+    (msg: string) => {
+      trFinalToastAtRef.current = Date.now();
+      try {
+        const w = window as unknown as {
+          __pijarTrFinalToast?: { msg: string; at: number }[];
+        };
+        const log = w.__pijarTrFinalToast ?? [];
+        log.push({ msg, at: Date.now() });
+        w.__pijarTrFinalToast = log;
+      } catch {
+        // Pencatatan gagal tidak boleh menggagalkan toast.
+      }
+      showToast(msg, { durationMs: 6000 });
+    },
+    [showToast],
+  );
 
   // PACER terjemah (DESAIN §D4a): tunggu sampai 1 token tersedia lalu
   // ambil. false = dibatalkan (isStale) saat menunggu. Token dihitung
@@ -2240,6 +2284,20 @@ export default function Page() {
         return out;
       };
       let done = done0;
+      // FIX5 (b): penghitung progres yang jujur.
+      // - totalRun: total BERJALAN — tumbuh saat teks baru masuk lewat
+      //   antrean (observer more:true) selama run; total parameter
+      //   hanya total collect awal. Tanpa ini done melampaui total
+      //   (live: 12649/7881).
+      // - countedIds: id yang SUDAH dihitung ke `done` di run ini —
+      //   retry teks gagal (dihapus dari trDoneTextsRef lalu di-fetch
+      //   + di-apply ulang) dulu menghitung id yang sama DUA kali.
+      // - shownTotal: total yang DITAMPILKAN — tidak pernah di bawah
+      //   done, supaya tampilan "x/y" tidak pernah mustahil apa pun
+      //   penyebabnya (node hilang, drift recollect, dsb.).
+      let totalRun = total;
+      const countedIds = new Set<string>();
+      const shownTotal = () => Math.max(totalRun, done);
       let stopRun = false;
       let hardStopShown = false;
       let lastRetryToastAt = 0;
@@ -2269,9 +2327,12 @@ export default function Page() {
         // FIX2: ronde recollect/follow-up (quiet) tetap menampilkan
         // progres bila showProgress — tidak ada jalur run yang diam
         // >5 dtk. Toast akhir tetap ditekan untuk ronde quiet (di bawah).
-        if (total < 20 || (opts?.quiet && !opts?.showProgress)) return;
-        const pct = Math.min(100, Math.round((done / total) * 100));
-        showToast(`Menerjemahkan… ${pct}% (${done}/${total})`, {
+        if (totalRun < 20 || (opts?.quiet && !opts?.showProgress)) return;
+        // FIX5 (b): persen + penyebut memakai total berjalan, dan
+        // tidak pernah menampilkan done > total.
+        const st = shownTotal();
+        const pct = Math.min(100, Math.round((done / st) * 100));
+        showToast(`Menerjemahkan… ${pct}% (${done}/${st})`, {
           sticky: true,
         });
       };
@@ -2301,8 +2362,17 @@ export default function Page() {
           items: applyItems,
         });
         markKnown(batch);
-        done += applyItems.length;
-        setTrPageEntry(tabId, { done, total });
+        // FIX5 (b): hitung tiap id SEKALI per run — apply ulang di
+        // ronde retry (teks gagal) tidak boleh menambah `done` lagi.
+        let added = 0;
+        for (const item of applyItems) {
+          if (!countedIds.has(item.id)) {
+            countedIds.add(item.id);
+            added++;
+          }
+        }
+        done += added;
+        setTrPageEntry(tabId, { done, total: shownTotal() });
         progressToast();
       };
       // Satu batch -> POST /api/translate lewat pacer (DESAIN §D4b).
@@ -2774,10 +2844,10 @@ export default function Page() {
       const watchdogTimer = window.setTimeout(() => {
         if (isStale()) return;
         showToast(
-          `Terjemahan belum selesai — ${done} dari ${total} teks sudah diterjemahkan`,
+          `Terjemahan belum selesai — ${done} dari ${shownTotal()} teks sudah diterjemahkan`,
           { sticky: true },
         );
-        setTrPageEntry(tabId, { done, total });
+        setTrPageEntry(tabId, { done, total: shownTotal() });
       }, WATCHDOG_MS);
       // Hard stop absolut 15 menit sejak run dimulai (FIX2: 10 menit;
       // FIX3: 15 menit — run dingin butuh ~500-700 dtk pada upstream
@@ -2808,10 +2878,10 @@ export default function Page() {
         // menggantikannya; heartbeat run ini sudah berhenti (stopRun)
         // jadi tidak ada yang menimpanya lebih dulu.
         showToast(
-          `Terjemahan belum selesai — ${done} dari ${total} teks sudah diterjemahkan. Melanjutkan sisa terjemahan…`,
+          `Terjemahan belum selesai — ${done} dari ${shownTotal()} teks sudah diterjemahkan. Melanjutkan sisa terjemahan…`,
           { sticky: true },
         );
-        setTrPageEntry(tabId, { done, total });
+        setTrPageEntry(tabId, { done, total: shownTotal() });
       }, HARD_STOP_MS);
       try {
         // FIX3 (item 2): ronde LANJUTAN — follow-up observer maupun
@@ -2833,7 +2903,8 @@ export default function Page() {
           setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
           trDoneTextsRef.current.delete(tabId);
           trFailedTextsRef.current.delete(tabId);
-          showToast(
+          // FIX5 (c): toast akhir — 6 dtk + tercatat.
+          showFinalTranslateToast(
             first === "failed-rate"
               ? "Server terjemahan sibuk — coba lagi sebentar lagi"
               : "Terjemahan gagal — halaman tidak diubah",
@@ -2859,6 +2930,16 @@ export default function Page() {
                 !trInflightTextsRef.current.has(it.text),
             );
             if (fresh.length > 0) {
+              // FIX5 (b): total run ikut tumbuh dengan teks baru yang
+              // masuk lewat antrean (observer more:true) — teks-teks
+              // itu bukan bagian total collect awal. Chunk stream
+              // biasa sudah termasuk total awal, jadi hanya `extra`
+              // yang dicatat handler more:true yang ditambahkan.
+              const extra = trQueueExtraRef.current.get(tabId) ?? 0;
+              if (extra > 0) {
+                trQueueExtraRef.current.set(tabId, 0);
+                totalRun += extra;
+              }
               await processRound(fresh, { followUp: true });
               continue;
             }
@@ -2941,10 +3022,11 @@ export default function Page() {
         // atau ronde sebelumnya), toastnya sebagian, bukan sukses.
         if (!hardStopShown && !opts?.quiet) {
           if (failedTotal > 0 && !opts?.followUp)
-            showToast(
+            showFinalTranslateToast(
               `Sebagian teks gagal diterjemahkan — ${failedTotal} teks dibiarkan aslinya`,
             );
-          else if (!opts?.followUp) showToast("Halaman diterjemahkan");
+          else if (!opts?.followUp)
+            showFinalTranslateToast("Halaman diterjemahkan");
         } else if (
           !hardStopShown &&
           opts?.quiet &&
@@ -2952,19 +3034,29 @@ export default function Page() {
           (opts?.followUp === true || done === done0)
         ) {
           if (failedTotal > 0)
-            showToast(
+            showFinalTranslateToast(
               `Sebagian teks gagal diterjemahkan — ${failedTotal} teks dibiarkan aslinya`,
             );
-          else showToast("Halaman diterjemahkan");
+          else showFinalTranslateToast("Halaman diterjemahkan");
         }
       } finally {
         window.clearInterval(heartbeatTimer);
         window.clearTimeout(watchdogTimer);
         window.clearTimeout(hardStopTimer);
         trRunnerActiveRef.current.delete(tabId);
+        // FIX5 (b): sisa `extra` yang tidak terkuras run ini tidak
+        // boleh terbawa — teksnya (bila masih antre) ikut collect
+        // berikutnya dengan total baru.
+        trQueueExtraRef.current.set(tabId, 0);
       }
     },
-    [sendTranslateCommand, setTrPageEntry, showToast, acquireTranslateToken],
+    [
+      sendTranslateCommand,
+      setTrPageEntry,
+      showToast,
+      showFinalTranslateToast,
+      acquireTranslateToken,
+    ],
   );
   // TERJEMAH OCR (§12b): shim mengirim hasil OCR per gambar (satu
   // pesan per gambar, lines = baris OCR + bbox dalam koordinat piksel
@@ -3142,7 +3234,13 @@ export default function Page() {
         imageId,
         lines: outLines,
       });
-      showToast("Teks pada gambar diterjemahkan");
+      // FIX5 (c): jangan timpa toast akhir terjemah halaman yang baru
+      // tampil (<6 dtk) — toast OCR per gambar dulu menimpa toast
+      // sukses halaman sesaat sesudah run selesai, sehingga toast
+      // sukses praktis tidak terlihat. Overlay OCR di gambar tetap
+      // diterapkan; toast halaman yang sudah menyatakan selesai cukup.
+      if (Date.now() - trFinalToastAtRef.current >= 6000)
+        showToast("Teks pada gambar diterjemahkan");
     },
     [sendTranslateCommand, showToast, acquireTranslateToken],
   );
@@ -3447,7 +3545,19 @@ export default function Page() {
         const res = await fetch("/api/translate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ texts: [gsheet.query], target: "id" }),
+          // fastFirst (temuan 4, Des 2026): seleksi juga dict-first.
+          // Alasan terukur di live: gtx 429 terus-menerus dari egress
+          // Vercel + kuota anonim MyMemory habis tiap hari, sehingga
+          // rantai default membayar 2 percobaan gagal (~2,1 dtk) sebelum
+          // dict berhasil, dan footer sempat berlabel "MyMemory" saat
+          // kuota MyMemory masih ada; dict-first ~0,9 dtk dan footer
+          // stabil "Google Translate" selama dict sehat. Rantai fallback
+          // tetap utuh (dict -> gtx -> MyMemory), hanya urutannya.
+          body: JSON.stringify({
+            texts: [gsheet.query],
+            target: "id",
+            fastFirst: true,
+          }),
           signal: ctrl.signal,
         });
         if (tselLatestRef.current !== stamp) return;
@@ -3742,6 +3852,24 @@ export default function Page() {
           if (trRunnerActiveRef.current.has(senderId)) {
             const q = trQueueRef.current.get(senderId) ?? [];
             trQueueRef.current.set(senderId, [...freshMore, ...q]);
+            // FIX5 (b): teks-teks ini baru bagi runner yang sedang
+            // jalan (total collect-nya sudah lewat) — catat supaya
+            // total run ikut tumbuh saat antrean dikuras. TAPI hanya
+            // yang benar-benar belum antre: teks chunk stream yang
+            // masih antre (belum diterapkan, belum dikenal, belum
+            // in-flight) SUDAH termasuk total run — bila ikut dihitung,
+            // total menggelembung palsu (staging: 7214 -> 13008
+            // padahal halaman ~8013 node) dan persen jadi merendah.
+            const queuedTexts = new Set<string>();
+            for (const qi of q) queuedTexts.add(qi.text);
+            const extraFresh = freshMore.filter(
+              (it) => !queuedTexts.has(it.text),
+            );
+            const extra = trQueueExtraRef.current.get(senderId) ?? 0;
+            trQueueExtraRef.current.set(
+              senderId,
+              extra + extraFresh.length,
+            );
             return;
           }
           const done0 = trPageRef.current[senderId]?.done ?? 0;
@@ -3801,10 +3929,10 @@ export default function Page() {
                 ...(trFailedTextsRef.current.get(senderId)?.values() ?? []),
               ].reduce((n, c) => n + c, 0);
               if (failedLeft > 0)
-                showToast(
+                showFinalTranslateToast(
                   `Sebagian teks gagal diterjemahkan — ${failedLeft} teks dibiarkan aslinya`,
                 );
-              else showToast("Halaman diterjemahkan");
+              else showFinalTranslateToast("Halaman diterjemahkan");
             } else if (!pending.retriedEmpty) {
               window.setTimeout(() => {
                 if (!trPageRef.current[senderId]?.enabled) return;
@@ -3815,7 +3943,10 @@ export default function Page() {
               }, 1500);
             } else {
               setTrPageEntry(senderId, { enabled: false, done: 0, total: 0 });
-              showToast("Tidak ada teks yang terdeteksi di halaman ini");
+              // FIX5 (c): toast akhir — 6 dtk + tercatat.
+              showFinalTranslateToast(
+                "Tidak ada teks yang terdeteksi di halaman ini",
+              );
             }
             return;
           }
@@ -4177,6 +4308,7 @@ export default function Page() {
     runOcrTranslate,
     setTrPageEntry,
     showToast,
+    showFinalTranslateToast,
     requestPageTranslateCollect,
     scheduleTrRecollect,
   ]);
@@ -5972,8 +6104,16 @@ export default function Page() {
                       </button>
                     </div>
                   )}
+                  {/* Footer atribusi: jujur soal mesin. Bila teks sudah
+                      Bahasa Indonesia (skipped server — tidak ada mesin
+                      yang menerjemahkan), JANGAN klaim "Diterjemahkan
+                      oleh Google Translate": API mengembalikan source
+                      google-gtx untuk skipped padahal tidak ada yang
+                      diterjemahkan (temuan 4, Des 2026). */}
                   <div className="gsheet-source">
-                    Diterjemahkan oleh {translateSourceLabel(tsel.source)}
+                    {tsel.skipped
+                      ? "Tidak perlu diterjemahkan."
+                      : `Diterjemahkan oleh ${translateSourceLabel(tsel.source)}`}
                   </div>
                 </>
               )}

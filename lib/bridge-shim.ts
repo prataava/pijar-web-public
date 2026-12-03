@@ -823,9 +823,24 @@ try{
      parent, yang memicu handler yang sama seperti shortcut parent
      (runShortcut di app/page.tsx). HANYA kombinasi terdaftar yang
      diteruskan — tombol lain tidak pernah dikirim.
-     Guard sama seperti parent: abaikan saat mengetik di
-     input/textarea/select/contentEditable + abaikan e.repeat. Esc
-     diteruskan juga supaya sheet/panel/vault bisa ditutup dan Chrome
+     PAKSA-DARI-INPUT (Des 2026, TEMUAN 1): kombinasi TERDAFTAR
+     diteruskan JUGA saat fokus di input/textarea/select/
+     contentEditable — guard editable yang lama sengaja dilepas DI
+     SINI saja (bukan di parent, bukan di __swallowKey). Alasannya:
+     tidak satu pun kombinasi terdaftar yang memasukkan teks —
+     Ctrl+Shift+F tidak punya fungsi ketik, dan Ctrl+Alt+<huruf>
+     pada layout yang memakai Ctrl+Alt sebagai AltGr menghasilkan
+     e.key = karakter hasil (mis. "@", "ß", "€"), BUKAN huruf
+     dasar, sehingga tidak cocok dengan __shortcutCombos dan tidak
+     pernah diteruskan. Yang dijaga tetap: e.repeat diabaikan, dan
+     HANYA kombinasi terdaftar yang diteruskan (tombol lain, termasuk
+     Ctrl+C/V/X/A di dalam input, tidak pernah dikirim — copy/paste/
+     select-all di input tetap jalan seperti biasa).
+     __swallowKey (logika proctoring — kombinasi mana yang
+     disembunyikan dari halaman) TIDAK disentuh: dari dalam input,
+     halaman tetap melihat kombinasi itu seperti sebelumnya; yang
+     berubah hanya parent ikut menjalankan shortcut-nya.
+     Esc diteruskan juga supaya sheet/panel/vault bisa ditutup dan Chrome
      bisa ditampilkan lagi dari dalam iframe (rantai prioritas Esc ada
      di parent; bila tidak ada yang terbuka, parent tidak melakukan
      apa-apa).
@@ -849,7 +864,6 @@ try{
       var isVault = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && k === "f";
       var isWeb = e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && !!__shortcutCombos[k];
       if(!isEsc && !isVault && !isWeb) return;
-      if(!isEsc && __isEditableTarget(e.target)) return;
       var combo = isEsc ? "esc" : (isVault ? "vault" : k);
       try{ window.parent.postMessage({type:"pijar-shortcut", combo: combo}, window.location.origin); }catch(err){}
     }catch(err){}
@@ -2157,7 +2171,11 @@ try{
    text kosong = seleksi dibatalkan (parent menyembunyikan gelembung).
    rect dalam koordinat viewport iframe (parent menambahkan offset +
    faktor scale iframe). Input/textarea: pakai selectionStart/End
-   (window.getSelection tidak mencakup seleksi di dalam input).
+   (window.getSelection tidak mencakup seleksi di dalam input) —
+   KECUALI tipe yang selectionStart-nya null (email/number/...):
+   Chrome mencerminkan seleksi itu di window.getSelection() dengan
+   isCollapsed=true, jadi dibaca dari cerminan + rect input (PAKSA-
+   SELEKSI-INPUT, Des 2026).
    Didaftarkan lewat __addInternal supaya lolos dari blokir listener
    shim sendiri; debounce 120 ms supaya drag-select tidak membanjiri
    parent. Tidak pernah preventDefault — seleksi/copy tetap native. */
@@ -2208,11 +2226,32 @@ try{
       var rect = null;
       var ae = null;
       try{ ae = document.activeElement; }catch(e){}
-      if(ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA") && typeof ae.selectionStart === "number" && typeof ae.selectionEnd === "number" && ae.selectionEnd > ae.selectionStart){
+      var __inField = !!(ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA"));
+      if(__inField && typeof ae.selectionStart === "number" && typeof ae.selectionEnd === "number" && ae.selectionEnd > ae.selectionStart){
         text = (ae.value || "").slice(ae.selectionStart, ae.selectionEnd);
         var ar = ae.getBoundingClientRect();
         rect = { left: ar.left, top: ar.top, right: ar.right, bottom: ar.bottom, width: ar.width, height: ar.height };
-      } else {
+      } else if(__inField){
+        /* PAKSA-SELEKSI-INPUT (Des 2026, TEMUAN 2): pada tipe input
+           yang selectionStart-nya null (email/number/date/...),
+           Chrome tetap MENCERMINKAN seleksi di window.getSelection()
+           — toString() berisi teksnya, tapi isCollapsed=true dan
+           rect-nya 0 — sehingga cabang dokumen di bawah (yang
+           mensyaratkan !isCollapsed) melewatkannya dan shim malah
+           mengirim CLEAR. Terbukti di halaman login: seleksi di input
+           type=email "Masukkan Email" mengirim text:"" (gelembung
+           tertutup), padahal getSelection().toString() = teksnya.
+           Baca cerminan itu + pakai rect input itu sendiri (rect
+           getSelection 0x0 tidak bisa dipakai untuk posisi gelembung).
+           Bila cerminan juga kosong, jatuh ke cabang dokumen di bawah
+           seperti sebelumnya (tidak ada perubahan perilaku lama). */
+        try{ var __gs = window.getSelection ? window.getSelection() : null; if(__gs) text = __gs.toString(); }catch(e2){}
+        if(text){
+          var ar2 = ae.getBoundingClientRect();
+          rect = { left: ar2.left, top: ar2.top, right: ar2.right, bottom: ar2.bottom, width: ar2.width, height: ar2.height };
+        }
+      }
+      if(!text){
         var sel = null;
         try{ sel = window.getSelection ? window.getSelection() : null; }catch(e){}
         if(sel && sel.rangeCount > 0 && !sel.isCollapsed){

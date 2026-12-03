@@ -79,8 +79,78 @@ function terjemahGalat(err: unknown): Error {
 
 /** Satu koneksi DB yang dipakai ulang selama halaman hidup. */
 let janjiDb: Promise<IDBDatabase> | null = null;
+/** Penanda internal: database ada tapi object store 'files' hilang
+ *  (lihat bukaDbDenganVersi) — pemanggil harus coba versi lebih tinggi. */
+const STORE_MISSING = 'VAULT_STORE_MISSING';
+/** Versi DB yang terakhir berhasil dicoba; naik saat self-heal. */
+let versiDb = DB_VERSION;
 
-/** Buka (atau buat) database; lempar Error Indonesia bila tidak bisa. */
+/** Buka database pada satu versi tertentu; tolak bila store hilang. */
+function bukaDbDenganVersi(version: number): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(DB_NAME, version);
+    } catch (e) {
+      // Buka sinkron melempar (mis. DB rusak): jangan biarkan janji
+      // yang ditolak ini tersimpan sebagai janjiDb selamanya — bukaDb
+      // yang mengatur ulang janjiDb=null pada kegagalan (lihat bawah).
+      reject(terjemahGalat(e));
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        // Database sudah ada di versi ini TANPA store 'files':
+        // onupgradeneeded tidak akan terpanggil lagi pada versi yang
+        // sama, dan semua transaksi akan gagal NotFoundError. Tutup
+        // lalu minta pemanggil mencoba versi +1 supaya upgrade jalan.
+        db.close();
+        reject(new Error(STORE_MISSING));
+        return;
+      }
+      resolve(db);
+    };
+    req.onerror = () => {
+      const err = req.error;
+      if (err && err.name === 'VersionError') {
+        // DB sudah ada di versi LEBIH TINGGI (mis. hasil self-heal
+        // sesi sebelumnya): pemanggil harus mencoba versi lebih tinggi.
+        // Bawa namanya apa adanya supaya bukaDb bisa mengenalinya.
+        const e = new Error('VERSION_ERROR');
+        e.name = 'VersionError';
+        reject(e);
+        return;
+      }
+      reject(terjemahGalat(err));
+    };
+    req.onblocked = () => {
+      reject(
+        new Error(
+          'Penyimpanan lokal diblokir karena tab lain masih memakai versi lama. Tutup tab lain dari situs ini lalu coba lagi.',
+        ),
+      );
+    };
+  });
+}
+
+/** Buka (atau buat) database; lempar Error Indonesia bila tidak bisa.
+ *  SELF-HEAL (temuan 3, Des 2026): bila database sudah ada di versi
+ *  saat ini TANPA object store 'files' — mis. pernah dibuka polos
+ *  tanpa onupgradeneeded (probe luar, DevTools, atau crash di tengah
+ *  upgrade) — vault sebelumnya rusak permanen: setiap refresh()
+ *  melempar NotFoundError dan pengguna hanya melihat "Gagal memuat
+ *  file" padahal vault kosong. Sekarang: tutup lalu buka dengan versi
+ *  +1 supaya onupgradeneeded membuat store-nya; bila DB sudah di
+ *  versi lebih tinggi (hasil heal sesi lalu), naikkan juga versinya.
+ *  Maks. 3 percobaan; kegagalan total TIDAK di-cache — janjiDb
+ *  dilepas supaya buka ulang vault bisa mencoba lagi. */
 function bukaDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === 'undefined') {
     return Promise.reject(
@@ -90,33 +160,31 @@ function bukaDb(): Promise<IDBDatabase> {
     );
   }
   if (!janjiDb) {
-    janjiDb = new Promise<IDBDatabase>((resolve, reject) => {
-      let req: IDBOpenDBRequest;
-      try {
-        req = indexedDB.open(DB_NAME, DB_VERSION);
-      } catch (e) {
-        reject(terjemahGalat(e));
-        return;
-      }
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+    const p: Promise<IDBDatabase> = (async () => {
+      let version = versiDb;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const db = await bukaDbDenganVersi(version);
+          versiDb = version;
+          return db;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : '';
+          const nama = e instanceof Error ? e.name : '';
+          if (msg === STORE_MISSING || nama === 'VersionError') {
+            version = version + 1;
+            continue;
+          }
+          throw e;
         }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => {
-        janjiDb = null;
-        reject(terjemahGalat(req.error));
-      };
-      req.onblocked = () => {
-        janjiDb = null;
-        reject(
-          new Error(
-            'Penyimpanan lokal diblokir karena tab lain masih memakai versi lama. Tutup tab lain dari situs ini lalu coba lagi.',
-          ),
-        );
-      };
+      }
+      throw new Error('Gagal mengakses penyimpanan lokal (IndexedDB).');
+    })();
+    janjiDb = p;
+    // Kegagalan total jangan di-cache: lepas supaya percobaan berikut
+    // bisa membuka lagi (sebelumnya janji yang ditolak tersimpan
+    // selamanya, jadi sekali gagal = gagal terus sampai reload).
+    p.catch(() => {
+      if (janjiDb === p) janjiDb = null;
     });
   }
   return janjiDb;

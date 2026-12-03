@@ -15,22 +15,36 @@
 //     translate.google.com/m (302). Catatan penting: endpoint ini
 //     TIDAK memblokir IP egress Vercel (kebalikan Google Search) —
 //     justru request langsung dari VM kena 429 "Sorry...".
-//  2. CADANGAN: MyMemory —
+//  2. CADANGAN: Google Translate client=dict-chrome-ex —
+//     endpoint & format respons SAMA persis dengan gtx, hanya
+//     parameter client yang beda, tapi bucket rate-limit-nya
+//     TERPISAH: terbukti dari VM mengembalikan 200 + terjemahan
+//     benar ("Halo dunia, ini adalah ujian layanan terjemahan.")
+//     di menit yang sama gtx mengembalikan 429, 5x beruntun 200
+//     (~0,8–1,0 dtk), teks 1394 karakter OK, deteksi "id" OK,
+//     sl=en OK. Jadi ini BUKAN mesin beda vendor, melainkan jalur
+//     kedua ke backend Google yang sama — tetap berguna sebagai
+//     cadangan ketika gtx 429 (kuota MyMemory juga habis) karena
+//     429-nya tidak menular antar client.
+//     TEMUAN 5 (3 Des 2026): dict DIPINDAH ke posisi kedua rantai
+//     (gtx -> dict -> MyMemory), MENGGANTIKAN MyMemory yang dulu
+//     kedua. Alasan terukur: saat MyMemory masih punya kuota, bulk
+//     SELALU jatuh ke MyMemory (kualitas kata-per-kata, kasar —
+//     artefak "pada 1894," untuk "and", frasa berulang, sisa kata
+//     Inggris — teramati live 17:45 3 Des, tes singkat live
+//     mengembalikan source mymemory) dan dict tidak pernah dicoba.
+//     dict = backend Google yang sama (kualitas jauh di atas
+//     MyMemory) dan terbukti menangani bulk di staging (GATE2:
+//     100% paragraf, 3/3 run). MyMemory tetap ada sebagai
+//     cadangan TERAKHIR sebelum failed:true.
+//  3. CADANGAN TERAKHIR: MyMemory —
 //     GET https://api.mymemory.translated.net/get
 //       ?q=<teks>&langpair=en|id
 //     Parse responseData.translatedText. Batas keras 500 karakter/query
-//     (lebih dari itu -> 403 QUERY LENGTH LIMIT); kuota anonim per IP.
-//  3. CADANGAN KEDUA (3 Des 2026, Item 5): Google Translate
-//     client=dict-chrome-ex — endpoint & format respons SAMA persis
-//     dengan gtx, hanya parameter client yang beda, tapi bucket
-//     rate-limit-nya TERPISAH: terbukti dari VM mengembalikan 200 +
-//     terjemahan benar ("Halo dunia, ini adalah ujian layanan
-//     terjemahan.") di menit yang sama gtx mengembalikan 429, 5x
-//     beruntun 200 (~0,8–1,0 dtk), teks 1394 karakter OK, deteksi
-//     "id" OK, sl=en OK. Jadi ini BUKAN mesin beda vendor, melainkan
-//     jalur kedua ke backend Google yang sama — tetap berguna sebagai
-//     cadangan ketika gtx 429 (kuota MyMemory juga habis) karena
-//     429-nya tidak menular antar client.
+//     (lebih dari itu -> 403 QUERY LENGTH LIMIT); kuota anonim per IP
+//     (habis = "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE
+//     TRANSLATIONS FOR TODAY" — ditolak sebagai gagal supaya rantai
+//     lanjut ke mesin berikut, bukan dipakai sebagai terjemahan).
 //  4. Fallback akhir per item: kembalikan teks asli + failed:true
 //     (JANGAN kosongkan teks — halaman/seleksi tetap terbaca).
 // LibreTranslate TIDAK dipakai: instance resmi sekarang wajib key,
@@ -493,9 +507,10 @@ async function translateMyMemory(text: string): Promise<EngineResult | null> {
   };
 }
 
-/* ---------- per item: cache -> gtx -> MyMemory -> dict-chrome-ex -> teks asli ----------
- * fastFirst=true: urutan mesin dict -> gtx -> MyMemory (hanya gelombang
- * pertama terjemah halaman; lihat komentar urutan mesin di bawah). */
+/* ---------- per item: cache -> gtx -> dict-chrome-ex -> MyMemory -> teks asli ----------
+ * fastFirst=true: urutan mesin dict -> gtx -> MyMemory (gelombang
+ * pertama terjemah halaman DAN terjemah seleksi — lihat komentar urutan
+ * mesin di bawah). */
 async function translateOne(
   text: string,
   sl: "auto" | "en",
@@ -535,24 +550,33 @@ async function translateOne(
       engine: "google-gtx",
     };
   }
-  // FIX-FV: urutan mesin. Default: gtx -> MyMemory -> dict-chrome-ex
-  // (tidak berubah). fastFirst (hanya dipakai gelombang pertama
-  // terjemah halaman — 4 batch kecil): dict -> gtx -> MyMemory.
+  // FIX-FV: urutan mesin. Default: gtx -> dict-chrome-ex ->
+  // MyMemory (TEMUAN 5, 3 Des 2026 — dulu gtx -> MyMemory ->
+  // dict-chrome-ex; MyMemory yang kedua membuat bulk selalu jatuh ke
+  // MyMemory saat kuotanya masih ada, dan dict tidak pernah dicoba:
+  // kualitas bulk live kasar ala MyMemory, tes singkat live
+  // mengembalikan source mymemory. dict = backend Google yang sama
+  // dengan bucket terpisah, kualitas jauh di atas MyMemory, dan
+  // terbukti menangani bulk di staging — jadi ia yang dicoba kedua,
+  // MyMemory hanya cadangan terakhir). fastFirst (gelombang pertama
+  // terjemah halaman + terjemah seleksi): dict -> gtx -> MyMemory.
   // Alasan terukur (3 Des 2026, curl langsung dari egress sandbox):
   // gtx 429 3/3 (0,7-1,0 dtk), MyMemory 429 3/3 (0,7-0,8 dtk),
-  // dict-chrome-ex 200 3/3 (0,5-0,8 dtk) — saat gtx/MyMemory kena
+  // dict-chrome-ex 200 3/3 (0,5-0,8 dtk) — dan di live 3 Des 18:0x WIB:
+  // rantai default 8/8 google-dict ~2,1 dtk vs fastFirst 8/8 google-dict
+  // ~0,9 dtk (ronde 2: ~1,9 dtk vs ~1,5 dtk). Saat gtx/MyMemory kena
   // rate-limit, tiap item dingin membayar 2 percobaan gagal sebelum
   // dict berhasil (~2 dtk/item), dan batch pertama 12 item jadi
   // 2,3-4,2 dtk (bahkan 4,4-5,8 dtk). dict-first tidak pernah lebih
   // lambat dari rantai default (dict = backend Google yang sama,
   // bucket terpisah) dan jauh lebih cepat saat gtx/MyMemory 429.
-  // fastFirst TIDAK mengubah rantai global: bulk/potongan/OCR/seleksi
-  // tetap memakai urutan default; hanya gelombang pertama yang
+  // fastFirst TIDAK mengubah rantai global: bulk/potongan/OCR tetap
+  // memakai urutan default; hanya gelombang pertama + seleksi yang
   // menandai fastFirst: true di body request.
   type EngineName = "dict" | "gtx" | "mymemory";
   const order: readonly EngineName[] = fastFirst
     ? ["dict", "gtx", "mymemory"]
-    : ["gtx", "mymemory", "dict"];
+    : ["gtx", "dict", "mymemory"];
   for (const eng of order) {
     const r =
       eng === "gtx"
@@ -618,9 +642,10 @@ export async function POST(req: NextRequest) {
     source?: unknown;
     fastFirst?: unknown;
   };
-  // FIX-FV: fastFirst=true hanya dari gelombang pertama terjemah
-  // halaman (client app/page.tsx) — urutan mesin dict-first untuk
-  // batch itu saja; semua pemanggil lain memakai rantai default.
+  // FIX-FV: fastFirst=true dari gelombang pertama terjemah halaman
+  // dan dari terjemah seleksi (client app/page.tsx) — urutan mesin
+  // dict-first untuk request itu saja; semua pemanggil lain memakai
+  // rantai default.
   const fastFirst = obj.fastFirst === true;
   const target = typeof obj.target === "string" ? obj.target : "id";
   if (target !== "id") {
