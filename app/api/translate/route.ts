@@ -24,7 +24,7 @@
 //     (~0,8–1,0 dtk), teks 1394 karakter OK, deteksi "id" OK,
 //     sl=en OK. Jadi ini BUKAN mesin beda vendor, melainkan jalur
 //     kedua ke backend Google yang sama — tetap berguna sebagai
-//     cadangan ketika gtx 429 (kuota MyMemory juga habis) karena
+//     cadangan ketika gtx 429, karena
 //     429-nya tidak menular antar client.
 //     TEMUAN 5 (3 Des 2026): dict DIPINDAH ke posisi kedua rantai
 //     (gtx -> dict -> MyMemory), MENGGANTIKAN MyMemory yang dulu
@@ -35,16 +35,27 @@
 //     mengembalikan source mymemory) dan dict tidak pernah dicoba.
 //     dict = backend Google yang sama (kualitas jauh di atas
 //     MyMemory) dan terbukti menangani bulk di staging (GATE2:
-//     100% paragraf, 3/3 run). MyMemory tetap ada sebagai
-//     cadangan TERAKHIR sebelum failed:true.
-//  3. CADANGAN TERAKHIR: MyMemory —
+//     100% paragraf, 3/3 run).
+//  3. DULU ADA — MyMemory, DIHAPUS ronde 2 (3 Des 2026, ITEM 1):
 //     GET https://api.mymemory.translated.net/get
 //       ?q=<teks>&langpair=en|id
-//     Parse responseData.translatedText. Batas keras 500 karakter/query
-//     (lebih dari itu -> 403 QUERY LENGTH LIMIT); kuota anonim per IP
-//     (habis = "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE
-//     TRANSLATIONS FOR TODAY" — ditolak sebagai gagal supaya rantai
-//     lanjut ke mesin berikut, bukan dipakai sebagai terjemahan).
+//     BUKTI (respons mentah, 3 Des 2026): MyMemory mengembalikan
+//     segmen Translation Memory yang SALAH untuk kata umum —
+//     "energy" -> "Tenaga Ahli" (match 0.99, MateCat TM),
+//     "water" -> "panas" (match 1.0, MateCat TM). Segmen TM itu
+//     berasal dari dokumen energi/hukum Indonesia yang tidak ada
+//     hubungannya dengan artikel yang diterjemahkan — persis sampah
+//     "Tenaga Ahli"/"SKK Migas" yang teramati live di artikel
+//     Photosynthesis. MyMemory hanya dipakai bila kedua jalur
+//     Google 429 — jadi tepat saat upstream terdegradasi (halaman
+//     besar), fragmen-fragmen pendek ("energy", "water", kata
+//     tautan) jatuh ke TM dan ditempel sebagai terjemahan.
+//     Dihapus dari rantai: bila kedua jalur Google gagal, item
+//     dikembalikan failed:true + teks asli (jauh lebih baik dari
+//     sampah — halaman tetap terbaca, runner me-retry di akhir run
+//     dan toast akhir jujur "sebagian gagal"). JANGAN masukkan lagi
+//     mesin berbasis TM tanpa validasi output (lihat
+//     isJunkTranslation di bawah).
 //  4. Fallback akhir per item: kembalikan teks asli + failed:true
 //     (JANGAN kosongkan teks — halaman/seleksi tetap terbaca).
 // LibreTranslate TIDAK dipakai: instance resmi sekarang wajib key,
@@ -105,10 +116,8 @@ const MAX_TOTAL_CHARS = 16_000;
 const ITEM_CONCURRENCY = 6;
 const REQUEST_BUDGET_MS = 25_000;
 // Chunk upstream: gtx aman sampai ~2000 karakter (teruji), tapi
-// potong per ~1500 agar aman dari batas panjang URL; MyMemory keras
-// di 500 karakter.
+// potong per ~1500 agar aman dari batas panjang URL.
 const GTX_CHUNK_CHARS = 1500;
-const MYMEMORY_CHUNK_CHARS = 500;
 // Jeda antar request upstream agar tidak memicu 429 Google di masa
 // depan (IP egress Vercel shared).
 const UPSTREAM_DELAY_MS = 150;
@@ -117,11 +126,7 @@ const TRANSLATE_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 export type TranslateStatus = "ok" | "partial" | "error";
-export type TranslateSource =
-  | "google-gtx"
-  | "mymemory"
-  | "google-dict"
-  | "mixed";
+export type TranslateSource = "google-gtx" | "google-dict" | "mixed";
 export type TranslationItem = {
   original: string;
   translated: string;
@@ -145,7 +150,7 @@ type CacheValue = {
   sourceLang: string;
   failed: boolean;
   skipped: boolean;
-  source: "google-gtx" | "mymemory" | "google-dict";
+  source: "google-gtx" | "google-dict";
 };
 const cache = new Map<string, { at: number; body: CacheValue }>();
 // Token bucket per IP (DESAIN §D3): { tokens, updatedAt }; isi ulang
@@ -198,7 +203,7 @@ function sleep(ms: number): Promise<void> {
 function normKey(s: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
-/** Decode HTML entity di hasil terjemahan mentah (MyMemory kadang
+/** Decode HTML entity di hasil terjemahan mentah (Google kadang
  *  mengembalikan "&#x0D;", "&amp;", "&#39;" tanpa decode). Tangani
  *  entity bernama umum, numerik desimal (&#13;) dan heksadesimal
  *  (&#x0D;). Entity yang tidak dikenal dibiarkan apa adanya. CR hasil
@@ -237,7 +242,7 @@ function decodeHtmlEntities(s: string): string {
 
 /* ---------- heuristik lokal Bahasa Indonesia (P1, Des 2026) ----------
  * Dipakai SEBELUM upstream supaya kalimat Indonesia tidak dikirim ke
- * Google/MyMemory (hemat kuota + tidak salah terdeteksi sebagai Inggris
+ * Google (hemat kuota + tidak salah terdeteksi sebagai Inggris
  * sarat kata serapan, mis. "internet / system / digital / data").
  * Hanya kata UTUH yang dihitung (bukan substring — "di" di dalam
  * "digital" tidak dihitung). Pola ejaan yang dipakai sengaja sempit
@@ -254,8 +259,8 @@ function decodeHtmlEntities(s: string): string {
  * (>= 3 huruf) sudah cukup bila teks <= 4 kata ("Login dengan
  * Google"), dan satu kata serapan yang ejaannya sama di kedua bahasa
  * ("Email") dilewati bila teks hanya kata itu saja. Tanpa ini
- * MyMemory (yang tidak mendeteksi bahasa) merusak label Indonesia
- * pendek yang lolos: "Ubah Alamat Email" -> "Alamat Email",
+ * mesin (dulu MyMemory, yang tidak mendeteksi bahasa) merusak label
+ * Indonesia pendek yang lolos: "Ubah Alamat Email" -> "Alamat Email",
  * "Email" -> "Surel". */
 /* ---------- backstop rumus (ITEM 2, Des 2026) ----------
  * Mesin terjemah merusak rumus kimia telanjang: "CO" -> "BERSAMA",
@@ -291,11 +296,163 @@ function formulaInfo(
     hasTwoLetter: syms.some((s) => s.length === 2),
   };
 }
-/** Teks yang seluruhnya rumus kimia — kembalikan apa adanya. */
+/** Teks yang seluruhnya rumus kimia — kembalikan apa adanya.
+ * RONDE 2 (ITEM 1, 3 Des 2026): ditambah SIMBOL TUNGGAL + MUATAN.
+ * Bukti live: fragmen "O" (pecahan H<sub>2</sub>O — shim lama tidak
+ * menahannya, lihat lib/bridge-shim.ts) diterjemahkan Google
+ * dict-chrome-ex menjadi "HAI" ("H2O" -> "H2 HAI", "O2" -> "HAI2").
+ * Satu huruf unsur ("O", "H", ...) + muatan opsional ("H+", "O-",
+ * "H⁺") kini dilewati tanpa mesin. Trade-off yang disadari: kata
+ * ganti Inggris "I" (satu huruf, juga simbol iodin) ikut dilewati —
+ * node satu huruf "I" di halaman artikel praktis tidak ada (kata
+ * ganti selalu menempel dalam kalimat), dan dibiarkan Inggris jauh
+ * lebih aman daripada dirusak mesin. */
 function isFormulaText(text: string): boolean {
   const info = formulaInfo(text);
   if (!info) return false;
-  return info.hasDigit || info.hasTwoLetter || info.symbols === 2;
+  if (info.hasDigit || info.hasTwoLetter || info.symbols === 2) return true;
+  if (info.symbols === 1) {
+    const t = text.trim();
+    // Simbol tunggal telanjang ("O", "H") atau bermuatan ("H+", "O-").
+    if (/^[A-Za-z]$/.test(t)) return true;
+    if (/^[A-Za-z][+\-−⁺⁻]$/.test(t)) return true;
+  }
+  return false;
+}
+/* ---------- metadata kutipan COinS/OpenURL (RONDE 2, ITEM 1 — lanjutan) ----------
+ * Atribut title <span class="Z3988"> Wikipedia berisi metadata kutipan
+ * mesin (mis. "ctx_ver=Z39.88-2004&rft_val_fmt=info%3Aofi%2Ffmt%3Akev%2F..."),
+ * BUKAN teks manusia. Google gagal menerjemahkan string URL-encoded
+ * panjang ini (null dari kedua mesin — terbukti live 3 Des 2026: 18 teks
+ * gagal deterministik di 3 run E2E, semuanya ctx_ver=...), sehingga run
+ * berakhir "sebagian gagal" padahal isinya bukan konten. Lewati apa
+ * adanya (skipped:true, bukan failed) — seperti rumus. Pola sengaja
+ * sempit: awalan ctx_ver=Z39.88 atau penanda rft_val_fmt= (khas OpenURL,
+ * mustahil muncul dalam kalimat biasa). */
+function isCoinsText(text: string): boolean {
+  const t = text.trim();
+  return /^ctx_ver=Z39\.88/i.test(t) || t.includes("rft_val_fmt=");
+}
+/* ---------- validasi junk (RONDE 2, ITEM 1) ----------
+ * Jaring pengaman bila sebuah mesin mengembalikan terjemahan yang
+ * jelas-jelas bukan terjemahan input (segmen Translation Memory
+ * dari dokumen lain). Daftar ini HANYA berisi frasa yang terbukti
+ * muncul sebagai sampah live dan mustahil menjadi terjemahan sah
+ * dari teks Inggris umum yang dikirim route ini: "Tenaga Ahli"
+ * (TM untuk "energy") dan "SKK Migas" (nama lembaga, dari segmen
+ * TM dokumen energi/hukum). Sengaja TIDAK berisi kata umum
+ * ("panas", "migas", "gas bumi") — kata-kata itu bisa menjadi
+ * terjemahan sah dalam konteks lain, dan sumbernya (MyMemory)
+ * sudah dihapus dari rantai (lihat header). Bila output cocok,
+ * mesin itu dianggap gagal dan rantai lanjut ke mesin berikut;
+ * bila semua gagal, item kembali failed:true + teks asli. */
+const JUNK_OUTPUT_PHRASES = ["tenaga ahli", "skk migas"];
+function isJunkTranslation(translated: string): boolean {
+  const lower = translated.toLowerCase();
+  return JUNK_OUTPUT_PHRASES.some((p) => lower.includes(p));
+}
+/* ---------- masking rumus di dalam kalimat (RONDE 2, ITEM 1) ----------
+ * Proteksi whole-text (isFormulaText) tidak menutup rumus yang
+ * menempel dalam kalimat — dan shim pun mengumpulkan node campuran
+ * ("Water is split: 2 H", "O + 2 NADP", "+ light → 2 NADPH + 2 H"):
+ * Google menerjemahkan "H" lepas itu sebagai "jam" (H = hour) —
+ * "Water is split: 2 H" -> "Air terbelah: 2 jam" (terbukti di
+ * staging, 3 Des 2026). Jadi sebelum teks dikirim ke mesin, token
+ * rumus di dalam kalimat DIGANTI placeholder "⟦n⟧" (lolos utuh
+ * lewat Google — teruji: "Water is split: 2 ⟦0⟧" -> "Air terbelah:
+ * 2 ⟦0⟧"), lalu dikembalikan sesudah terjemahan. Bila placeholder
+ * hilang/rusak di output, hasil mesin itu DITOLAK (coba mesin
+ * berikut, lalu failed:true + teks asli) — jangan pernah menempel
+ * hasil yang kehilangan rumusnya.
+ * Kandidat dicari dengan regex kata-utuh (\b di kedua ujung supaya
+ * "Ph" di "Photosynthesis" tidak ikut — sesudah "Ph" tidak ada
+ * batas kata), lalu DIVALIDASI dengan formulaInfo yang sama
+ * (tersusun dari simbol unsur + angka / 2 simbol / bermuatan /
+ * simbol tunggal). "I"/"A" tidak pernah di-mask (kata Inggris).
+ * False positive hanya berarti token itu dibiarkan Inggris — tidak
+ * pernah dirusak. */
+const FORMULA_TOKEN_RE =
+  /\b\d*\s*(?:[A-Z][a-z]?[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079]*)+(?:[+\-⁺⁻])?\b/g;
+function isFormulaToken(candidate: string): boolean {
+  const t = candidate.trim();
+  const info = formulaInfo(t);
+  if (!info) return false;
+  if (info.hasDigit || info.hasTwoLetter || info.symbols === 2) return true;
+  if (info.symbols === 1) {
+    if (/^[A-Z]$/.test(t)) return t !== "I" && t !== "A";
+    if (/^[A-Z][+\-−⁺⁻]$/.test(t)) return true;
+    if (/^\d+\s*[A-Z]$/.test(t)) return true;
+  }
+  return false;
+}
+function maskFormulas(text: string): {
+  maskedText: string;
+  tokens: string[];
+} {
+  const tokens: string[] = [];
+  const take = (m: string): string => {
+    const idx = tokens.length;
+    tokens.push(m);
+    return `⟦${idx}⟧`;
+  };
+  let out = text.replace(FORMULA_TOKEN_RE, (m) => {
+    if (!isFormulaToken(m)) return m;
+    return take(m);
+  });
+  // (b) Satuan "X/Y" (RONDE 2): "mol/L" diterjemahkan Google
+  // menjadi "perempuan jalang" (terbukti live + staging, dict).
+  // Hanya bila salah satu sisi adalah satuan yang dikenal — jadi
+  // "and/or" (bukan satuan) tetap diterjemahkan normal.
+  out = out.replace(
+    /\b[A-Za-zµ]{1,4}\d*\s*\/\s*[A-Za-zµ]{1,4}\d*\b/g,
+    (m) => {
+      const sides = m.split(/\s*\/\s*/);
+      const bare = (s: string): string => s.replace(/[0-9]/g, "");
+      if (sides.some((s) => UNIT_WORDS.has(bare(s)))) return take(m);
+      return m;
+    },
+  );
+  // (c) Huruf Yunani / mikro lepas (RONDE 2): "α" -> "A", "µ" ->
+  // "M", "Δ" -> "D" di Google (terbukti staging). Token yang
+  // mengandung huruf Yunani/µ + huruf ASCII berikutnya ("ΔG")
+  // di-mask utuh; huruf Yunani di dalam kata Latin ("alpha")
+  // tidak kena (bukan karakter Yunani).
+  out = out.replace(/[α-ωΑ-Ωµ][A-Za-z]{0,3}/g, (m) => take(m));
+  // (d) Simbol keadaan "(s)/(l)/(g)/(aq)" (RONDE 2): "(l)" ->
+  // "(aku)" di Google (terbukti live + staging). Tanda kurung +
+  // 1-2 huruf kecil di-mask utuh; penanda daftar "(a)"/"(x)"
+  // ikut tertahan pun tidak masalah (dikembalikan apa adanya).
+  out = out.replace(/\([a-z]{1,2}\)/g, (m) => take(m));
+  return { maskedText: out, tokens };
+}
+/** Satuan yang dikenal (untuk validasi satuan "X/Y" — sisi yang
+ *  bukan satuan tidak ikut di-mask). Sengaja peka huruf besar/kecil
+ *  ("mol" ya, "Mol" bukan; "L" ya, "l" bukan). */
+const UNIT_WORDS = new Set([
+  "mol", "mmol", "µmol", "nmol", "pmol", "mg", "g", "kg", "kJ", "J",
+  "cal", "kcal", "W", "m", "km", "cm", "mm", "nm", "µm", "mL", "L",
+  "dL", "s", "ms", "min", "h", "M", "mM", "µM", "nM", "Pa", "kPa",
+  "atm", "Hz", "kHz", "MHz", "N", "eV", "keV", "MeV", "cd", "oz",
+  "lb", "ft", "in", "yd", "mi", "gal", "t", "kt",
+]);
+/** Kembalikan placeholder ke token rumus aslinya. null = output
+ *  mesin merusak placeholder (hilang/duplikat) — hasil ditolak. */
+function unmaskTranslation(
+  translated: string,
+  tokens: string[],
+): string | null {
+  let out = translated;
+  const seen = new Set<number>();
+  out = out.replace(/⟦(\d+)⟧/g, (m, n: string) => {
+    const idx = parseInt(n, 10);
+    if (!Number.isFinite(idx) || idx < 0 || idx >= tokens.length)
+      return m;
+    seen.add(idx);
+    return tokens[idx];
+  });
+  if (seen.size !== tokens.length) return null;
+  if (/⟦\d+⟧/.test(out)) return null;
+  return out;
 }
 const ID_FUNCTION_WORDS = new Set([
   "yang", "dan", "di", "ke", "dari", "adalah", "silakan", "untuk",
@@ -313,9 +470,9 @@ const ID_STRONG_WORDS = new Set([
   // Label UI Indonesia (ITEM 3, Des 2026): kata-kata ini BUKAN kata
   // Inggris, jadi satu saja sudah cukup menandai teks Indonesia.
   // Tanpa ini label pendek Pijar ("Ubah Alamat Email", "Nomor
-  // Peserta/Email/No. Telp", "Kirim Verifikasi") lolos ke MyMemory
-  // yang menganggapnya Inggris dan merusaknya ("Ubah" hilang,
-  // "Telp" -> "Telepon", "Login" -> "Masuk"). Daftar ini sengaja
+  // Peserta/Email/No. Telp", "Kirim Verifikasi") lolos ke mesin
+  // yang menganggapnya Inggris dan merusaknya (dulu MyMemory:
+  // "Ubah" hilang, "Telp" -> "Telepon", "Login" -> "Masuk"). Daftar ini sengaja
   // TIDAK berisi kata serapan yang juga kata Inggris ("login",
   // "detail", "google") — kata seperti itu tidak membuktikan bahasa.
   "ubah", "alamat", "nomor", "peserta", "telp", "telepon", "masuk",
@@ -499,65 +656,18 @@ async function translateGoogle(
   return { translated, sourceLang: detected || sl, skipped: false };
 }
 
-/* ---------- mesin 2: MyMemory ---------- */
-async function translateMyMemory(text: string): Promise<EngineResult | null> {
-  // Heuristik lokal yang sama seperti jalur gtx: jangan pernah
-  // menerjemahkan teks yang sudah Indonesia lewat MyMemory (jalur ini
-  // sebelumnya selalu sourceLang:"en", skipped:false).
-  if (looksIndonesian(text)) {
-    return { translated: text, sourceLang: "id", skipped: true };
-  }
-  const chunks = splitIntoChunks(text, MYMEMORY_CHUNK_CHARS);
-  const parts: string[] = [];
-  for (let i = 0; i < chunks.length; i++) {
-    if (i > 0) await sleep(UPSTREAM_DELAY_MS);
-    const url =
-      `https://api.mymemory.translated.net/get` +
-      `?q=${encodeURIComponent(chunks[i].text)}&langpair=en|id`;
-    let res: { status: number; body: string };
-    try {
-      res = await fetchWithTimeout(url);
-    } catch {
-      return null;
-    }
-    if (res.status === 429) return null;
-    if (res.status !== 200) return null;
-    if (res.body.includes("MYMEMORY WARNING")) return null;
-    let data: unknown;
-    try {
-      data = JSON.parse(res.body);
-    } catch {
-      return null;
-    }
-    const obj = data as {
-      responseData?: { translatedText?: string };
-      responseStatus?: number;
-      quotaFinished?: boolean;
-    };
-    if (obj.responseStatus === 429 || obj.quotaFinished) return null;
-    const t = obj.responseData?.translatedText;
-    if (!t || !t.trim()) return null;
-    if (t.includes("MYMEMORY WARNING")) return null;
-    parts.push(t);
-  }
-  return {
-    translated: decodeHtmlEntities(joinChunks(parts, chunks)),
-    sourceLang: "en",
-    skipped: false,
-  };
-}
-
-/* ---------- per item: cache -> gtx -> dict-chrome-ex -> MyMemory -> teks asli ----------
- * fastFirst=true: urutan mesin dict -> gtx -> MyMemory (gelombang
+/* ---------- per item: cache -> gtx -> dict-chrome-ex -> teks asli ----------
+ * fastFirst=true: urutan mesin dict -> gtx (gelombang
  * pertama terjemah halaman DAN terjemah seleksi — lihat komentar urutan
- * mesin di bawah). */
+ * mesin di bawah). MyMemory DIHAPUS dari rantai ronde 2 (lihat header):
+ * bila kedua jalur Google gagal, item failed:true + teks asli. */
 async function translateOne(
   text: string,
   sl: "auto" | "en",
   target: string,
   fastFirst?: boolean,
 ): Promise<
-  TranslationItem & { engine: "google-gtx" | "mymemory" | "google-dict" | null }
+  TranslationItem & { engine: "google-gtx" | "google-dict" | null }
 > {
   const key = `${target}\0${sl}\0${normKey(text)}`;
   const cached = cacheGet(key);
@@ -594,6 +704,27 @@ async function translateOne(
       engine: "google-gtx",
     };
   }
+  // Backstop COinS (RONDE 2, ITEM 1 — lanjutan): metadata kutipan, bukan
+  // konten — lewati tanpa mesin (lihat isCoinsText). Tanpa ini, string
+  // ctx_ver=... gagal di kedua mesin Google dan dihitung gagal.
+  if (isCoinsText(text)) {
+    const value: CacheValue = {
+      translated: text,
+      sourceLang: "",
+      failed: false,
+      skipped: true,
+      source: "google-gtx",
+    };
+    cacheSet(key, value);
+    return {
+      original: text,
+      translated: text,
+      sourceLang: "",
+      failed: false,
+      skipped: true,
+      engine: "google-gtx",
+    };
+  }
   // Heuristik lokal dulu: teks Indonesia dilewati tanpa upstream.
   if (looksIndonesian(text)) {
     const value: CacheValue = {
@@ -613,49 +744,68 @@ async function translateOne(
       engine: "google-gtx",
     };
   }
-  // FIX-FV: urutan mesin. Default: gtx -> dict-chrome-ex ->
-  // MyMemory (TEMUAN 5, 3 Des 2026 — dulu gtx -> MyMemory ->
-  // dict-chrome-ex; MyMemory yang kedua membuat bulk selalu jatuh ke
-  // MyMemory saat kuotanya masih ada, dan dict tidak pernah dicoba:
-  // kualitas bulk live kasar ala MyMemory, tes singkat live
-  // mengembalikan source mymemory. dict = backend Google yang sama
-  // dengan bucket terpisah, kualitas jauh di atas MyMemory, dan
-  // terbukti menangani bulk di staging — jadi ia yang dicoba kedua,
-  // MyMemory hanya cadangan terakhir). fastFirst (gelombang pertama
-  // terjemah halaman + terjemah seleksi): dict -> gtx -> MyMemory.
+  // FIX-FV: urutan mesin. Default: gtx -> dict-chrome-ex.
+  // (Riwayat: dulu gtx -> MyMemory -> dict-chrome-ex; MyMemory yang
+  // kedua membuat bulk selalu jatuh ke MyMemory saat kuotanya masih
+  // ada — kualitas kasar ala TM, tes singkat live mengembalikan
+  // source mymemory. dict = backend Google yang sama dengan bucket
+  // terpisah, kualitas jauh di atas MyMemory, dan terbukti menangani
+  // bulk di staging. Ronde 2: MyMemory DIHAPUS dari rantai —
+  // buktinya mengembalikan "Tenaga Ahli" untuk "energy" dan "panas"
+  // untuk "water" (lihat header) — jadi rantai kini hanya dua jalur
+  // Google.) fastFirst (gelombang pertama terjemah halaman +
+  // terjemah seleksi): dict -> gtx.
   // Alasan terukur (3 Des 2026, curl langsung dari egress sandbox):
-  // gtx 429 3/3 (0,7-1,0 dtk), MyMemory 429 3/3 (0,7-0,8 dtk),
-  // dict-chrome-ex 200 3/3 (0,5-0,8 dtk) — dan di live 3 Des 18:0x WIB:
-  // rantai default 8/8 google-dict ~2,1 dtk vs fastFirst 8/8 google-dict
-  // ~0,9 dtk (ronde 2: ~1,9 dtk vs ~1,5 dtk). Saat gtx/MyMemory kena
-  // rate-limit, tiap item dingin membayar 2 percobaan gagal sebelum
-  // dict berhasil (~2 dtk/item), dan batch pertama 12 item jadi
-  // 2,3-4,2 dtk (bahkan 4,4-5,8 dtk). dict-first tidak pernah lebih
-  // lambat dari rantai default (dict = backend Google yang sama,
-  // bucket terpisah) dan jauh lebih cepat saat gtx/MyMemory 429.
+  // gtx 429 3/3 (0,7-1,0 dtk), dict-chrome-ex 200 3/3 (0,5-0,8 dtk)
+  // — dan di live 3 Des 18:0x WIB: rantai default 8/8 google-dict
+  // ~2,1 dtk vs fastFirst 8/8 google-dict ~0,9 dtk (ronde 2: ~1,9 dtk
+  // vs ~1,5 dtk). Saat gtx kena rate-limit, tiap item dingin membayar
+  // 1 percobaan gagal sebelum dict berhasil. dict-first tidak pernah
+  // lebih lambat dari rantai default (dict = backend Google yang sama,
+  // bucket terpisah) dan jauh lebih cepat saat gtx 429.
   // fastFirst TIDAK mengubah rantai global: bulk/potongan/OCR tetap
   // memakai urutan default; hanya gelombang pertama + seleksi yang
   // menandai fastFirst: true di body request.
-  type EngineName = "dict" | "gtx" | "mymemory";
+  type EngineName = "dict" | "gtx";
   const order: readonly EngineName[] = fastFirst
-    ? ["dict", "gtx", "mymemory"]
-    : ["gtx", "dict", "mymemory"];
+    ? ["dict", "gtx"]
+    : ["gtx", "dict"];
+  // Masking rumus di dalam kalimat (RONDE 2): token rumus ("H2O",
+  // "2 H", "H+", "6CO2", ...) diganti placeholder sebelum dikirim
+  // ke mesin, dikembalikan sesudahnya. Tanpa ini "H" lepas di
+  // ujung kalimat diterjemahkan "jam". Bila placeholder rusak di
+  // output mesin, hasil itu ditolak (coba mesin berikut).
+  const masking = maskFormulas(text);
+  const effText = masking.maskedText;
+  const hasMask = masking.tokens.length > 0;
   for (const eng of order) {
     const r =
       eng === "gtx"
-        ? await translateGoogle(text, sl, "gtx")
-        : eng === "mymemory"
-          ? await translateMyMemory(text)
-          : await translateGoogle(text, sl, "dict-chrome-ex");
+        ? await translateGoogle(effText, sl, "gtx")
+        : await translateGoogle(effText, sl, "dict-chrome-ex");
     if (!r) continue;
+    let finalText = r.translated;
+    if (hasMask) {
+      if (r.skipped) {
+        // Mesin melewati teks (terdeteksi Indonesia): translated
+        // adalah input bermask — kembalikan ke teks asli.
+        finalText =
+          unmaskTranslation(r.translated, masking.tokens) ?? text;
+      } else {
+        const un = unmaskTranslation(r.translated, masking.tokens);
+        if (un === null) continue; // placeholder rusak -> mesin gagal
+        finalText = un;
+      }
+    }
+    // Validasi junk (RONDE 2): output yang mengandung frasa sampah
+    // TM yang terbukti ("Tenaga Ahli", "SKK Migas") dianggap gagal
+    // dari mesin ini — coba mesin berikut, jangan ditempel dan
+    // jangan di-cache.
+    if (!r.skipped && isJunkTranslation(finalText)) continue;
     const source: CacheValue["source"] =
-      eng === "gtx"
-        ? "google-gtx"
-        : eng === "mymemory"
-          ? "mymemory"
-          : "google-dict";
+      eng === "gtx" ? "google-gtx" : "google-dict";
     const value: CacheValue = {
-      translated: r.translated,
+      translated: finalText,
       sourceLang: r.sourceLang,
       failed: false,
       skipped: r.skipped,
@@ -664,7 +814,7 @@ async function translateOne(
     cacheSet(key, value);
     return {
       original: text,
-      translated: r.translated,
+      translated: finalText,
       sourceLang: r.sourceLang,
       failed: false,
       skipped: r.skipped,
@@ -771,7 +921,10 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
-    if (t.length > MAX_ITEM_CHARS) {
+    // COinS dikecualikan dari batas panjang (lihat isCoinsText): metadata
+    // itu dilewati tanpa mesin di translateOne, jadi panjangnya tidak
+    // boleh menggagalkan satu request penuh.
+    if (t.length > MAX_ITEM_CHARS && !isCoinsText(t)) {
       return NextResponse.json(
         {
           status: "error",
@@ -782,7 +935,7 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
-    total += t.length;
+    total += isCoinsText(t) ? 0 : t.length;
     texts.push(t);
   }
   if (total > MAX_TOTAL_CHARS) {
@@ -832,9 +985,24 @@ export async function POST(req: NextRequest) {
   // lagi. Urutan hasil dipertahankan (tulis ke results[i]).
   // results diisi placeholder gagal dulu supaya tidak ada slot kosong
   // bila worker berhenti di tengah jalan.
+  // CIRCUIT BREAKER (RONDE 2, ITEM 1): bila upstream sedang mati /
+  // 429 massal, tiap item membayar 2 percobaan gagal sebelum
+  // failed:true — satu batch 80 item bisa membakar seluruh budget
+  // 25 dtk untuk percobaan yang sia-sia, dan runner mengulang ronde
+  // yang sama berkali-kali (inilah macet diam-diam di 21%/25% live:
+  // progres tidak bergerak sementara tiap ronde mengulang kegagalan
+  // yang sama). Sesudah 8 item BERTURUT-TURUT gagal total, sisa item
+  // request ini langsung failed:true TANPA upstream — request kembali
+  // dalam hitungan detik (status partial), runner me-retry sekali di
+  // akhir run dengan backoff, dan bila upstream masih mati, toast
+  // akhir jujur "sebagian gagal" tampil alih-alih run menggantung.
+  // Sukses satu item me-reset hitungan (kegagalan tersebar bukan
+  // badai). Ambang 8: cukup besar supaya 1-2 item sulit (teks aneh)
+  // tidak mematikan batch, cukup kecil supaya badai berhenti cepat.
   const deadline = Date.now() + REQUEST_BUDGET_MS;
+  const breaker = { consecutiveFailures: 0, tripped: false };
   const results: (TranslationItem & {
-    engine: "google-gtx" | "mymemory" | "google-dict" | null;
+    engine: "google-gtx" | "google-dict" | null;
   })[] = texts.map((t) => ({
     original: t,
     translated: t,
@@ -852,14 +1020,24 @@ export async function POST(req: NextRequest) {
         const i = nextIdx++;
         if (i >= texts.length) return;
         if (Date.now() > deadline) return; // placeholder gagal tetap
+        if (breaker.tripped) return; // placeholder gagal tetap
         if (!firstInWorker) await sleep(UPSTREAM_DELAY_MS);
         firstInWorker = false;
         try {
-          results[i] = await translateOne(texts[i], sl, target, fastFirst);
+          const r = await translateOne(texts[i], sl, target, fastFirst);
+          results[i] = r;
+          if (r.failed) {
+            breaker.consecutiveFailures += 1;
+            if (breaker.consecutiveFailures >= 8) breaker.tripped = true;
+          } else {
+            breaker.consecutiveFailures = 0;
+          }
         } catch {
           // translateOne seharusnya tidak throw (mesin mengembalikan
           // null saat gagal) — bila tetap throw, biarkan placeholder
           // gagal supaya satu item tidak menggagalkan request.
+          breaker.consecutiveFailures += 1;
+          if (breaker.consecutiveFailures >= 8) breaker.tripped = true;
         }
       }
     },

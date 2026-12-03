@@ -647,14 +647,15 @@ function IconTranslate() {
   );
 }
 /** Label sumber terjemahan untuk footer sheet (nilai `source` dari
- *  /api/translate: "google-gtx" | "mymemory" | "google-dict" | "mixed").
+ *  /api/translate: "google-gtx" | "google-dict" | "mixed").
  *  "google-dict" = mesin ketiga (item 5, Des 2026): kamus Google — tetap
- *  berlabel "Google Translate", bukan string mentah. */
+ *  berlabel "Google Translate", bukan string mentah. MyMemory DIHAPUS
+ *  dari rantai ronde 2 (ITEM 1) — "mixed" kini hanya campuran dua
+ *  jalur Google, jadi labelnya "Google Translate". */
 function translateSourceLabel(source: string): string {
   if (source === "google-gtx") return "Google Translate";
   if (source === "google-dict") return "Google Translate";
-  if (source === "mymemory") return "MyMemory";
-  if (source === "mixed") return "Google Translate dan MyMemory";
+  if (source === "mixed") return "Google Translate";
   return source ? source : "penerjemah otomatis";
 }
 function IconCopy() {
@@ -804,8 +805,24 @@ export default function Page() {
      (Ctrl+Alt+<huruf>, pola sama seperti FILE-VAULT-SHORTCUT di atas).
      Ctrl+Shift+F TIDAK disentuh — tetap di listener-nya sendiri dan
      lolos dari guard di sini karena altKey-nya false.
-     - Abaikan saat mengetik di input/textarea/select/contentEditable
-       dan saat tombol diulang (repeat), supaya tidak mengganggu ketikan.
+     - Abaikan tombol yang diulang (repeat), supaya tidak mengganggu
+       ketikan.
+     - R2-ITEM3 (3a): kombinasi TERDAFTAR jalan JUGA saat fokus di
+       input/textarea/select/contentEditable (mis. address bar) —
+       cermin PAKSA-DARI-INPUT di shim bridge (lib/bridge-shim.ts):
+       tidak satu pun kombinasi terdaftar yang memasukkan teks, dan
+       pada layout yang memakai Ctrl+Alt sebagai AltGr, e.key-nya
+       karakter hasil (mis. "@") bukan huruf dasar, sehingga tidak
+       cocok dengan runShortcut dan ketikan tetap jalan. Guard
+       editable yang lama (return dini untuk SEMUA tombol dari input)
+       membuat Ctrl+Alt+G mati total saat address bar difokuskan
+       (terbukti harness S1b) — jadi guard itu DIHAPUS di listener
+       ini: listener ini hanya pernah bertindak untuk kombinasi
+       terdaftar (runShortcut menolak sisanya tanpa efek samping),
+       dan tombol lain lolos tanpa preventDefault.
+     - R2-MERGE: pengecualian untuk "m" — Ctrl+Alt+M saat fokus di
+       input/address bar TETAP diabaikan seperti sebelum ronde 2
+       (keputusan user pending); lihat carve-out di onWebKey.
      - preventDefault hanya untuk kombinasi yang dikenali (runShortcut
        mengembalikan true).
      - Esc dikecualikan dari guard mengetik: Esc di address bar sudah
@@ -831,18 +848,25 @@ export default function Page() {
         }
         return;
       }
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
       if (!e.ctrlKey || !e.altKey || e.shiftKey || e.metaKey) return;
       const k = e.key.toLowerCase();
+      // R2-MERGE: Ctrl+Alt+M saat fokus di input/address bar DIKECUALIKAN
+      // dari penghapusan guard (3a) — keputusan user soal M di address bar
+      // masih pending, ronde 2 tidak menyentuhnya. Guard editable lama
+      // dipertahankan HANYA untuk "m" (menu); kombinasi terdaftar lain
+      // tetap jalan dari input.
+      if (k === "m") {
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+      }
       if (!runShortcutRef.current(k)) return;
       e.preventDefault();
     };
@@ -1079,6 +1103,22 @@ export default function Page() {
     requestId: number;
     quiet?: boolean;
   } | null>(null);
+  // R2-ITEM3 (3b): requestId -> quiet untuk collect-ocr. Dibaca
+  // runOcrTranslate secara sinkron di awal (sebelum await) supaya
+  // re-kick diam-diam (onLoad / pijar-nav / pasca-restore) TIDAK
+  // membuka panel sendiri — hanya run manual (menu / Ctrl+Alt+G)
+  // yang membuka panel. Dipangkas ke 32 entri terakhir (requestId
+  // monoton naik; satu run hanya memakai satu requestId, jadi entri
+  // lama tidak pernah dibaca lagi).
+  const trOcrQuietReqRef = useRef<Map<number, boolean>>(new Map());
+  // R2-ITEM3 (3b): dokumen per tab yang terakhir dikirimi collect-ocr
+  // (cermin trCollectDocRef) — dipakai onLoad untuk membedakan load
+  // TERLAMBAT dari dokumen yang sama (panel dipertahankan) dari
+  // dokumen BARU (panel dibersihkan).
+  const trOcrDocRef = useRef(new Map<string, Document | null>());
+  // R2-ITEM3 (3b): debounce re-kick OCR sesudah pijar-nav (navigasi
+  // SPA) — cermin trNavDebounceRef untuk terjemah halaman (800 ms).
+  const trOcrNavDebounceRef = useRef<number | undefined>(undefined);
   // Timer re-collect terjadwal pasca-apply + debounce re-collect
   // sesudah pijar-nav (navigasi SPA saat terjemah aktif).
   const trRecollectTimerRef = useRef<number | undefined>(undefined);
@@ -1818,6 +1858,53 @@ export default function Page() {
       document.body.removeChild(ta);
     }
   }, []);
+  // R2-ITEM3 (3c): salin dengan LAPORAN sukses + batas waktu. copyText
+  // di atas tidak memberi tahu pemanggil apakah clipboard benar-benar
+  // terisi — writeText yang menggantung (izin clipboard "prompt" di
+  // browser cloud) / fallback execCommand yang gagal sama-sama diam,
+  // sehingga toast sukses bisa muncul tanpa isi, atau tidak muncul
+  // sama sekali bila promise-nya tidak pernah selesai. Helper ini:
+  // true = clipboard terisi (writeText resolve, atau execCommand
+  // mengembalikan true); false = gagal / timeout 5 dtk. HANYA dipakai
+  // copyOcrResults — pemanggil copyText lain tidak berubah.
+  const copyTextChecked = useCallback(async (text: string): Promise<boolean> => {
+    const viaExecCommand = (): boolean => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try {
+          ok = document.execCommand("copy");
+        } catch {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      // writeText bisa menggantung — balapan dengan timeout supaya
+      // toast tidak tertahan selamanya.
+      const done = await Promise.race([
+        navigator.clipboard
+          .writeText(text)
+          .then(() => true)
+          .catch(() => false),
+        new Promise<boolean>((r) => window.setTimeout(() => r(false), 5000)),
+      ]);
+      if (done) return true;
+    } catch {
+      // navigator.clipboard tidak tersedia — lanjut ke fallback.
+    }
+    return viaExecCommand();
+  }, []);
   const copySelection = useCallback(async () => {
     const text = selBubbleRef.current?.text ?? "";
     if (!text) return;
@@ -2222,6 +2309,18 @@ export default function Page() {
     ) => {
       if (!frame) return;
       const requestId = ++trRequestIdRef.current;
+      // R2-ITEM3 (3b): catat quiet per requestId (lihat
+      // trOcrQuietReqRef) — runOcrTranslate membacanya untuk
+      // memutuskan apakah run ini boleh membuka panel.
+      trOcrQuietReqRef.current.set(requestId, opts?.quiet === true);
+      if (trOcrQuietReqRef.current.size > 32) {
+        const oldest = trOcrQuietReqRef.current.keys().next().value;
+        if (oldest !== undefined)
+          trOcrQuietReqRef.current.delete(oldest);
+      }
+      // R2-ITEM3 (3b): catat dokumen yang dikirimi collect (cermin
+      // trCollectDocRef) — onLoad membedakan dokumen baru vs sama.
+      trOcrDocRef.current.set(tabId, frame.contentDocument);
       trOcrPendingRef.current = {
         tabId,
         requestId,
@@ -2436,10 +2535,15 @@ export default function Page() {
       // (isFormulaText di app/api/translate/route.ts): sisa sesudah
       // spasi/angka/operator dibuang harus tersusun dari simbol unsur
       // tabel periodik, lalu harus ada angka, simbol 2-huruf, atau
-      // tepat 2 simbol 1-huruf. Teks biasa tidak kena ("HELLO" /
+      // tepat 2 simbol 1-huruf. RONDE 2 (ITEM 1): ditambah SIMBOL
+      // TUNGGAL + MUATAN — fragmen "O" (pecahan H2O) diterjemahkan
+      // Google menjadi "HAI", jadi "O"/"H"/"H+"/"O-" dilewati tanpa
+      // mesin (trade-off: kata ganti "I" ikut dilewati — lihat
+      // route.ts). Teks biasa tidak kena ("HELLO" /
       // "Photosynthesis" gagal uji simbol). Lapis runner ini menutup
-      // cache klien lama berisi terjemahan rusak ("BERSAMA 2") dan
-      // server versi lama yang mengembalikan rumus yang sudah dirusak.
+      // cache klien lama berisi terjemahan rusak ("BERSAMA 2",
+      // "HAI") dan server versi lama yang mengembalikan rumus yang
+      // sudah dirusak.
       const FORMULA_ELEMENT_SYMS =
         "He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca|Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|Ge|As|Se|Br|Kr|Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|Tb|Dy|Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|Np|Pu|Am|Cm|Bk|Cf|Es|Fm|Md|No|Lr|Rf|Db|Sg|Bh|Hs|Mt|Ds|Rg|Cn|Nh|Fl|Mc|Lv|Ts|Og|H|B|C|N|O|F|P|S|K|V|Y|I|W|U";
       const isFormulaText = (text: string): boolean => {
@@ -2459,7 +2563,24 @@ export default function Page() {
         if (/[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079]/.test(t))
           return true;
         if (syms.some((s) => s.length === 2)) return true;
-        return syms.length === 2;
+        if (syms.length === 2) return true;
+        // RONDE 2: simbol tunggal ("O", "H") atau bermuatan ("H+").
+        if (syms.length === 1) {
+          if (/^[A-Za-z]$/.test(t)) return true;
+          if (/^[A-Za-z][+\-−⁺⁻]$/.test(t)) return true;
+        }
+        return false;
+      };
+      // Validasi junk (RONDE 2, ITEM 1 — cerminan isJunkTranslation
+      // di app/api/translate/route.ts): bila server (versi lama /
+      // cache) mengembalikan terjemahan berisi frasa sampah TM yang
+      // terbukti ("Tenaga Ahli", "SKK Migas"), jangan ditempel dan
+      // jangan di-cache — perlakukan item itu sebagai gagal supaya
+      // di-retry di akhir run dan toast akhir jujur.
+      const JUNK_OUTPUT_PHRASES = ["tenaga ahli", "skk migas"];
+      const isJunkTranslation = (translated: string): boolean => {
+        const lower = translated.toLowerCase();
+        return JUNK_OUTPUT_PHRASES.some((p) => lower.includes(p));
       };
       let done = done0;
       // FIX5 (b): penghitung progres yang jujur.
@@ -2630,6 +2751,19 @@ export default function Page() {
                 if (isFormulaText(tr.original)) {
                   byText.set(tr.original, tr.original);
                   trCacheRef.current.set(tr.original, tr.original);
+                  continue;
+                }
+                // JUNK (RONDE 2, ITEM 1): terjemahan berisi frasa
+                // sampah TM yang terbukti ("Tenaga Ahli", "SKK
+                // Migas") TIDAK ditempel dan TIDAK di-cache — item
+                // dicatat gagal (teks asli dipakai sementara) supaya
+                // di-retry di akhir run dan toast akhir jujur.
+                if (
+                  tr.failed !== true &&
+                  isJunkTranslation(tr.translated)
+                ) {
+                  byText.set(tr.original, tr.original);
+                  failed.add(tr.original);
                   continue;
                 }
                 byText.set(tr.original, tr.translated);
@@ -3292,6 +3426,10 @@ export default function Page() {
   // berikutnya dalam run yang sama menambah isi (dedupe per teks
   // asli). Bila sheet lain (search/translate) sedang terbuka, hasil
   // tetap dicatat tanpa merebut sheet — panel tidak dibuka paksa.
+  // R2-ITEM3 (3b): opts.autoOpen=false (re-kick diam-diam: onLoad /
+  // pijar-nav / pasca-restore) — isi dicatat tapi panel TIDAK dibuka:
+  // panel tidak boleh muncul sendiri sesudah navigasi, walau isinya
+  // segar. Hanya run manual (menu / Ctrl+Alt+G) yang membuka panel.
   // HARUS didefinisikan sebelum runOcrTranslate (dep array-nya memakai
   // callback ini — definisi di bawah = TDZ).
   const recordOcrPanelLines = useCallback(
@@ -3299,6 +3437,7 @@ export default function Page() {
       tabId: string,
       requestId: number,
       newLines: OcrPanelLine[],
+      opts?: { autoOpen?: boolean },
     ) => {
       if (newLines.length === 0) return;
       const cur = ocrRunRef.current;
@@ -3314,19 +3453,42 @@ export default function Page() {
           return add.length > 0 ? [...prev, ...add] : prev;
         });
       }
-      if (!gsheetRef.current) {
+      if (opts?.autoOpen !== false && !gsheetRef.current) {
         setGsheet({ query: "Hasil OCR gambar", state: "open", mode: "ocr" });
       }
     },
     [],
   );
   // Salin SEMUA teks hasil OCR (teks asli, per baris) dari panel.
+  // R2-ITEM3 (3c): toast sukses HANYA bila clipboard benar-benar
+  // terisi (copyTextChecked); gagal = toast gagal yang jujur, bukan
+  // toast sukses palsu. Durasi 3 dtk seperti toast "Disalin".
   const copyOcrResults = useCallback(async () => {
     const text = ocrLines.map((l) => l.original).join("\n");
     if (!text) return;
-    await copyText(text);
-    showToast("Hasil OCR disalin", { durationMs: 3000 });
-  }, [ocrLines, copyText, showToast]);
+    const ok = await copyTextChecked(text);
+    showToast(
+      ok ? "Hasil OCR disalin" : "Gagal menyalin teks OCR — coba lagi",
+      { durationMs: 3000 },
+    );
+  }, [ocrLines, copyTextChecked, showToast]);
+  // R2-ITEM3 (3b): bersihkan panel OCR saat TAB PEMILIK RUN-nya
+  // bernavigasi. Panel menampilkan hasil SATU run OCR milik SATU tab
+  // (ocrRunRef): begitu tab itu pindah halaman, isinya basi — tutup
+  // panel (bila mode "ocr") + buang isi + lupakan run-nya, supaya
+  // re-kick diam-diam sesudah navigasi tidak menghidupkannya lagi
+  // dengan isi basi/baru tanpa diminta. Navigasi tab LAIN tidak
+  // menyentuh panel (isinya masih berlaku untuk tab pemiliknya; user
+  // bisa kembali ke tab itu dan melihatnya). TIDAK dipanggil saat
+  // pindah tab tanpa navigasi.
+  // Dipanggil dari onLoad iframe (navigasi penuh — hanya bila dokumen
+  // BERGANTI, lihat trOcrDocRef) + handler pijar-nav (navigasi SPA).
+  const clearOcrPanelOnNav = useCallback((tabId: string) => {
+    if (ocrRunRef.current?.tabId !== tabId) return;
+    ocrRunRef.current = null;
+    setOcrLines([]);
+    if (gsheetRef.current?.mode === "ocr") setGsheet(null);
+  }, []);
   // TERJEMAH OCR (§12b): shim mengirim hasil OCR per gambar (satu
   // pesan per gambar, lines = baris OCR + bbox dalam koordinat piksel
   // gambar). Parent menerjemahkan tiap baris lewat /api/translate
@@ -3351,6 +3513,11 @@ export default function Page() {
       }[],
     ) => {
       if (!frame) return;
+      // R2-ITEM3 (3b): dibaca sinkron di awal — sesudah await pertama
+      // trOcrPendingRef bisa sudah dibersihkan handler ocr-done, jadi
+      // quiet harus ditangkap di sini (lihat trOcrQuietReqRef).
+      const runQuiet =
+        trOcrQuietReqRef.current.get(requestId) === true;
       // Diterima bila: collect-ocr manual yang masih ditunggu
       // (requestId cocok), tombol OCR manual menyala, atau terjemah
       // halaman menyala dan overlay OCR tidak sedang disupresi tombol OCR.
@@ -3489,7 +3656,25 @@ export default function Page() {
           imgW: l.imgW,
           imgH: l.imgH,
         }));
-      if (outLines.length === 0) return;
+      // R2-ITEM3 (3a): terjemahan GAGAL TOTAL (mis. /api/translate 429
+      // saat backend terdegradasi — sesi live 3 Des) tidak boleh lagi
+      // membuat panel hilang sama sekali: OCR-nya sendiri berhasil,
+      // jadi panel manual tetap dibuka dengan teks asli saja
+      // (translated kosong), sesuai maksud komentar di bawah ("baris
+      // yang gagal diterjemahkan tetap tampil dengan teks aslinya").
+      // Tanpa overlay (tidak ada terjemahan untuk ditempel) dan tanpa
+      // menandai gambar selesai (retry nanti tetap bisa memprosesnya).
+      if (outLines.length === 0) {
+        if (stillManualPending || stillManualOn) {
+          recordOcrPanelLines(
+            tabId,
+            requestId,
+            lines.map((l) => ({ original: l.text, translated: "" })),
+            { autoOpen: !runQuiet },
+          );
+        }
+        return;
+      }
       let set = trOcrDoneRef.current.get(tabId);
       if (!set) {
         set = new Set<string>();
@@ -3517,6 +3702,9 @@ export default function Page() {
             original: l.text,
             translated: translatedByText.get(l.text) ?? "",
           })),
+          // R2-ITEM3 (3b): re-kick diam-diam mencatat isi tanpa
+          // membuka panel sendiri (lihat trOcrQuietReqRef).
+          { autoOpen: !runQuiet },
         );
       }
       // FIX5 (c): jangan timpa toast akhir terjemah halaman yang baru
@@ -4599,6 +4787,48 @@ export default function Page() {
             requestPageTranslateCollect(senderId, f);
           }, 800);
         }
+        // R2-ITEM3 (3b): navigasi SPA saat tombol OCR manual menyala.
+        // Dokumennya SAMA (bukan load baru), jadi overlay OCR lama
+        // tetap menempel di DOM — menutupi konten halaman baru bila
+        // elemen gambarnya dipertahankan SPA (terbukti harness Q2) —
+        // dan panel menampilkan isi halaman lama. Maka: bersihkan
+        // panel + hapus overlay SEKARANG (clear-ocr ke shim dokumen
+        // yang sama), lalu re-kick OCR diam-diam sesudah debounce
+        // yang sama (navigasi bisa beruntun; re-kick tidak membuka
+        // panel — lihat trOcrQuietReqRef). Bila hanya terjemah
+        // halaman yang menyala (OCR dari jalur halaman), overlay lama
+        // tetap dihapus — re-collect halaman di atas me-OCR ulang
+        // konten baru lewat kickoff tertunda shim.
+        {
+          const ocrManualOn =
+            trOcrRef.current[senderId]?.enabled === true;
+          const pageOn = trPageRef.current[senderId]?.enabled === true;
+          if (ocrManualOn) {
+            clearOcrPanelOnNav(senderId);
+            sendTranslateCommand(senderFrame, {
+              type: "pijar-translate",
+              action: "clear-ocr",
+              requestId: ++trRequestIdRef.current,
+            });
+            if (trOcrNavDebounceRef.current !== undefined)
+              window.clearTimeout(trOcrNavDebounceRef.current);
+            trOcrNavDebounceRef.current = window.setTimeout(() => {
+              trOcrNavDebounceRef.current = undefined;
+              const f = iframeRefs.current[senderId] ?? null;
+              if (!f) return;
+              if (trOcrRef.current[senderId]?.enabled !== true) return;
+              if (trOcrPendingRef.current?.tabId === senderId) return;
+              trOcrDoneRef.current.delete(senderId);
+              requestOcrCollect(senderId, f, { quiet: true });
+            }, 800);
+          } else if (pageOn) {
+            sendTranslateCommand(senderFrame, {
+              type: "pijar-translate",
+              action: "clear-ocr",
+              requestId: ++trRequestIdRef.current,
+            });
+          }
+        }
       } else if (data.type === "pijar-open-tab" && typeof data.path === "string") {
         const rawPath = data.path;
         const target = targetFromRelayPath(rawPath);
@@ -4643,6 +4873,11 @@ export default function Page() {
     showFinalTranslateToast,
     requestPageTranslateCollect,
     scheduleTrRecollect,
+    // R2-ITEM3 (3b): dipakai blok OCR navigasi SPA di atas (semuanya
+    // useCallback stabil — tidak memicu subscribe ulang).
+    clearOcrPanelOnNav,
+    requestOcrCollect,
+    sendTranslateCommand,
   ]);
 
   // Known issue (FIX-FAKE-ALL-DETECT-REPORT.md §11): tab.path basi ~3 dtk
@@ -5412,10 +5647,32 @@ export default function Page() {
     try {
       if (document.fullscreenElement) {
         await document.exitFullscreen();
+      } else if (!document.fullscreenEnabled) {
+        // ITEM 4 R2: lingkungan (mis. browser cloud/tertanam) tidak
+        // mengizinkan Fullscreen API sama sekali — requestFullscreen
+        // pasti reject di sana. Bedakan pesannya supaya tidak terkesan
+        // klik user yang gagal: ini batas lingkungan, bukan bug.
+        showToast("Browser ini tidak mengizinkan layar penuh");
       } else {
         await document.documentElement.requestFullscreen();
       }
-    } catch {
+    } catch (e) {
+      // ITEM 4 R2: toast lama menelan DOMException (name/message)
+      // sehingga penyebab gagal di browser cloud 3 Des tidak pernah
+      // terekam. Simpan alasan persis di window supaya pemeriksaan
+      // live berikutnya bisa membacanya via evaluate.
+      try {
+        (
+          window as unknown as {
+            __pijarFsLastError?: { name: string; message: string };
+          }
+        ).__pijarFsLastError =
+          e instanceof Error
+            ? { name: e.name, message: e.message }
+            : { name: "UnknownError", message: String(e) };
+      } catch {
+        /* abaikan — pencatatan gagal tidak boleh menutupi toast */
+      }
       showToast("Layar penuh tidak bisa diaktifkan di sini");
     }
     setMenuOpen(false);
@@ -5979,6 +6236,22 @@ export default function Page() {
                     if (!(sameDoc && runActive)) {
                       setTrPageEntry(tab.id, { done: 0, total: 0 });
                       requestPageTranslateCollect(tab.id, frame);
+                    }
+                  }
+                  // R2-ITEM3 (3b): navigasi penuh (dokumen BERGANTI) =
+                  // panel OCR milik dokumen lama basi — tutup + buang
+                  // isinya SEBELUM re-kick. Load TERLAMBAT dari dokumen
+                  // yang SAMA (collect sudah dikirim untuk dokumen ini —
+                  // pola FIX2 trCollectDocRef) bukan navigasi: panel
+                  // dipertahankan.
+                  {
+                    const ocrKnownDoc = trOcrDocRef.current.get(tab.id);
+                    if (
+                      !!ocrKnownDoc &&
+                      !!frame.contentDocument &&
+                      ocrKnownDoc !== frame.contentDocument
+                    ) {
+                      clearOcrPanelOnNav(tab.id);
                     }
                   }
                   // TERJEMAH GAMBAR (OCR): dokumen baru kehilangan overlay

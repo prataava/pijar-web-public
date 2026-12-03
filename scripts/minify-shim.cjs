@@ -61,6 +61,9 @@ const MARKERS = [
   "pijar-desktop-mode",
   "pijar-translate",
   "pijar-translate-collect",
+  // RONDE 2 (ITEM 1): tabel simbol unsur — perlindungan rumus
+  // (strip regex + daftar unsur) harus selamat dari minifikasi.
+  "He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca",
   "pijar-translate-state",
   "pijar-translate-images",
   "pijar-translate-ocr",
@@ -124,6 +127,36 @@ async function main() {
   const missing = MARKERS.filter((m) => !code.includes(m));
   if (missing.length > 0) {
     throw new Error("minified shim lost markers: " + missing.join(", "));
+  }
+
+  // 3. ANTI-KORUPSI RUMUS (RONDE 2, ITEM 1, 3 Des 2026): backslash
+  // yang ditulis polos di template literal lib/bridge-shim.ts
+  // dimakan evaluasi template di atas ("\s" -> "s", "\-" -> "-").
+  // Di regex strip rumus itu menghasilkan kelas "s+-−" — range "+"
+  // s.d. "−" yang menelan SEMUA huruf — sehingga __trFormulaInfo
+  // selalu null dan TIDAK ADA perlindungan rumus yang hidup di shim
+  // yang disajikan (fragmen "+ 6H"/"O → C"/"H"/"O" lolos ke mesin
+  // dan "O" menjadi "HAI"). Perbaikannya ada di sumber (escape
+  // digandakan di bridge-shim.ts); tripwire ini memastikan
+  // korupsinya tidak pernah lolos lagi diam-diam:
+  //  (a) kelas korup "s+-" tidak boleh muncul di output;
+  //  (b) regex strip rumus harus tetap mengandung \s (spasi) —
+  //      sesudah cook + minify, kelas itu harus memuat "\s".
+  // Bila salah satu gagal, build GAGAL dengan pesan yang jelas —
+  // jangan "perbaiki" dengan menghapus assertion ini.
+  if (code.includes("s+-")) {
+    throw new Error(
+      "minified shim CORRUPT: formula strip regex contains 's+-' " +
+        "(template-cook ate a backslash: /\\s/ written single in " +
+        "lib/bridge-shim.ts becomes /s/ — double the escapes there)",
+    );
+  }
+  if (!/\[0-9[^\]]*\\s[^\]]*\]/.test(code)) {
+    throw new Error(
+      "minified shim CORRUPT: formula strip regex lost its \\s " +
+        "(whitespace) member — formula fragments with spaces " +
+        "('+ 6H', 'O → C') would leak to the translator",
+    );
   }
 
   const hash = crypto

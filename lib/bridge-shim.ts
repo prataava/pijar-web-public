@@ -2604,14 +2604,25 @@ try{
       if(!t) return null;
       if(!/[A-Za-z]/.test(t)) return null; /* angka saja bukan rumus */
       if(!__trElemSeqRe || !__trElemGRe) return null;
-      var rest = t.replace(/[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079\u207A\u207B\s+\-−→⇌=·•().,/:^]+/g, "");
+      /* RONDE 2 (ITEM 1): backslash di regex ini HARUS digandakan
+         (\\s, \\uXXXX, \\-), seperti pola lain di shim ini — file ini
+         adalah template literal dan di-cook dengan evaluasi template
+         (scripts/minify-shim.cjs): /\s/ yang ditulis polos menjadi
+         /s/ sesudah cook, dan "s+-" (s, lalu range "+" s.d. "−")
+         menghapus SEMUA huruf dari sisa rumus — __trFormulaInfo
+         selalu null, jadi TIDAK ADA perlindungan rumus yang hidup
+         di shim yang disajikan (terbukti di /shim.js live: kelas
+         "[0-9₀-₉²³¹⁰-⁹⁺⁻s+-−→...]"). Itulah mengapa fragmen
+         "+ 6H", "O → C", "H", "O" lolos ke runner dan "O" menjadi
+         "HAI" di mesin. */
+      var rest = t.replace(/[0-9\\u2080-\\u2089\\u00B2\\u00B3\\u00B9\\u2070-\\u2079\\u207A\\u207B\\s+\\-−→⇌=·•().,/:^]+/g, "");
       if(!rest) return null;
       if(!__trElemSeqRe.test(rest)) return null;
       var syms = rest.match(__trElemGRe) || [];
       if(syms.join("") !== rest) return null; /* parse tidak utuh */
       var hasTwoLetter = false;
       for(var i = 0; i < syms.length; i++) if(syms[i].length === 2){ hasTwoLetter = true; break; }
-      return { symbols: syms.length, hasDigit: /[0-9\u2080-\u2089\u00B2\u00B3\u00B9\u2070-\u2079]/.test(t), hasTwoLetter: hasTwoLetter };
+      return { symbols: syms.length, hasDigit: /[0-9\\u2080-\\u2089\\u00B2\\u00B3\\u00B9\\u2070-\\u2079]/.test(t), hasTwoLetter: hasTwoLetter };
     }catch(e){ return null; }
   }
   function __trIsFormulaText(s){
@@ -2621,6 +2632,15 @@ try{
       if(info.hasDigit) return true;
       if(info.hasTwoLetter) return true;
       if(info.symbols === 2) return true; /* "CO", "NO" — bukan kata */
+      /* RONDE 2 (ITEM 1): simbol tunggal ("O", "H") atau bermuatan
+         ("H+", "O-") — aturan yang SAMA seperti server/runner.
+         Bukti live: "O" pecahan H2O menjadi "HAI" di Google.
+         Trade-off "I" (kata ganti) ikut dilewati — lihat route.ts. */
+      if(info.symbols === 1){
+        var t2 = (s || "").trim();
+        if(/^[A-Za-z]$/.test(t2)) return true;
+        if(/^[A-Za-z][+\\-−⁺⁻]$/.test(t2)) return true;
+      }
       return false;
     }catch(e){ return false; }
   }
@@ -2628,7 +2648,14 @@ try{
      yang sama punya anak <sub>/<sup>/<math> (pecahan "6CO" +
      <sub>2</sub> serumah). Hanya dicek parent langsung (children,
      murah) — querySelector ke atas akan memindai seluruh subtree
-     tiap node dan melambatkan collect halaman besar. */
+     tiap node dan melambatkan collect halaman besar.
+     RONDE 2 (ITEM 1): tambah cek SAUDARA ancestor — huruf rumus
+     yang dibungkus elemen inline ("<b>O</b><sub>2</sub>",
+     "<i>H</i><sub>2</sub><i>O</i>", pola umum template chem
+     Wikipedia) lolos dari cek lama: parent langsungnya (<b>/<i>)
+     tidak punya anak <sub>, padahal <sub> adalah saudara parent
+     itu. Dicek sampai 3 tingkat ke atas (parent, kakek, buyut) —
+     cukup untuk pembungkus inline, tetap murah. */
   function __trInFormulaContext(node){
     try{
       var el = node.parentElement;
@@ -2644,6 +2671,21 @@ try{
               var ct = "";
               try{ ct = (ch[i].tagName || "").toUpperCase(); }catch(e){}
               if(ct === "SUB" || ct === "SUP" || ct === "MATH") return true;
+            }
+          }catch(e){}
+        }
+        /* RONDE 2: saudara dari ancestor ini (anak-anak dari parent
+           ancestor) — <sub>/<sup> di sebelah pembungkus inline. */
+        if(depth < 3){
+          try{
+            var par = el.parentElement;
+            if(par){
+              var sibs = par.children;
+              for(var j = 0; j < sibs.length; j++){
+                var st = "";
+                try{ st = (sibs[j].tagName || "").toUpperCase(); }catch(e){}
+                if(st === "SUB" || st === "SUP" || st === "MATH") return true;
+              }
             }
           }catch(e){}
         }
@@ -2831,6 +2873,11 @@ try{
                 var an = attrs[ai];
                 var av = el.getAttribute ? el.getAttribute(an) : null;
                 if(typeof av !== "string" || !av.trim()) continue;
+                /* R2-ITEM1-COINS: atribut title span.Z3988 Wikipedia berisi
+                   metadata kutipan COinS/OpenURL ("ctx_ver=Z39.88...") —
+                   bukan teks manusia; jangan dikumpulkan (hemat upstream
+                   + tidak dihitung gagal). */
+                if(/^ctx_ver=Z39\.88/i.test(av) || av.indexOf("rft_val_fmt=") !== -1) continue;
                 /* Asal = nilai PERTAMA kali atribut ini dilihat (lihat
                    __trAttrOrigMap): nilai yang sudah diterjemahkan
                    jangan jadi "asal" baru di collect ulang. */
@@ -3709,16 +3756,20 @@ try{
   /* Forwarder iframe bersarang (P1): shim di dokumen ini adalah
      "parent" bagi <iframe> di dalamnya. Bila sebuah pesan
      pijar-selection / pijar-translate-collect / pijar-translate-state
-     datang dari contentWindow salah satu <iframe> dokumen ini,
-     teruskan ke window.parent (origin check yang sama) supaya pesan
-     dari iframe terdalam sampai ke aplikasi. Pesan dari parent
-     sendiri (e.source === window.parent) TIDAK diteruskan. */
+     / pijar-shortcut datang dari contentWindow salah satu <iframe>
+     dokumen ini, teruskan ke window.parent (origin check yang sama)
+     supaya pesan dari iframe terdalam sampai ke aplikasi. Pesan dari
+     parent sendiri (e.source === window.parent) TIDAK diteruskan.
+     R2-ITEM3 (3a): "pijar-shortcut" HARUS ikut diteruskan — tanpa ini
+     Ctrl+Alt+<huruf> dari iframe BERSARANG mati di shim perantara
+     (bridge mengirim ke window.parent = dokumen iframe atas, bukan
+     ke aplikasi). */
   function __trForward(e){
     try{
       if(!e || e.origin !== window.location.origin) return;
       if(!e.data || typeof e.data.type !== "string") return;
       var t = e.data.type;
-      if(t !== "pijar-selection" && t !== "pijar-translate-collect" && t !== "pijar-translate-state" && t !== "pijar-translate-images" && t !== "pijar-translate-ocr" && t !== "pijar-translate-ocr-error" && t !== "pijar-translate-ocr-done") return;
+      if(t !== "pijar-selection" && t !== "pijar-translate-collect" && t !== "pijar-translate-state" && t !== "pijar-translate-images" && t !== "pijar-translate-ocr" && t !== "pijar-translate-ocr-error" && t !== "pijar-translate-ocr-done" && t !== "pijar-shortcut") return;
       var frames = document.querySelectorAll ? document.querySelectorAll("iframe") : [];
       for(var i = 0; i < frames.length; i++){
         try{
