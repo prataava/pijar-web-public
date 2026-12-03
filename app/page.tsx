@@ -1005,6 +1005,11 @@ export default function Page() {
         zeroStreak?: number;
         retriedEmpty?: boolean;
         freshSeen: number;
+        // RELOADFIX-SPIN (3 Des 2026): jumlah apply nyata
+        // (trDocAppliedRef) saat chunk pertama stream ini tiba —
+        // patokan "siklus ini menerapkan sesuatu atau tidak" di
+        // afterStream.
+        applied0?: number;
       }
     >(),
   );
@@ -1048,6 +1053,7 @@ export default function Page() {
     zeroStreak?: number;
     retriedEmpty?: boolean;
     newDoc?: boolean;
+    collectRetries?: number;
   } | null>(null);
   // FIX2 (item 3): dokumen yang terakhir dikirimi collect per tab —
   // identitas dokumen untuk membedakan "load event terlambat dari
@@ -1688,6 +1694,17 @@ export default function Page() {
     },
     [],
   );
+  // G2-FIX (4 Des 2026): sembunyikan toast yang sedang tampil, sinkron.
+  // Dipakai reloadActive (mekanisme A: toast sukses 6 dtk ronde
+  // pra-reload tidak boleh menyeberangi batas reload) dan onLoad
+  // dokumen baru. Setara dengan timer showToast yang habis, tapi
+  // terjadi saat klik — bukan 6 dtk kemudian.
+  const hideToast = useCallback(() => {
+    if (toastTimer.current !== null)
+      window.clearTimeout(toastTimer.current);
+    toastTimer.current = null;
+    setToast(null);
+  }, []);
   // FIX5 (c): stempel toast akhir terjemah halaman terakhir — dipakai
   // runOcrTranslate supaya toast OCR tidak menimpa toast sukses halaman
   // sesaat sesudah run selesai.
@@ -2213,6 +2230,9 @@ export default function Page() {
         recollect?: boolean;
         zeroStreak?: number;
         retriedEmpty?: boolean;
+        // RELOADFIX-RETRY (3 Des 2026): hitungan percobaan collect
+        // yang sudah dilakukan untuk tab ini (lihat timeout di bawah).
+        collectRetries?: number;
       },
     ) => {
       if (!frame) return;
@@ -2251,6 +2271,7 @@ export default function Page() {
         zeroStreak: opts?.zeroStreak,
         retriedEmpty: opts?.retriedEmpty,
         newDoc: isNewDoc,
+        collectRetries: opts?.collectRetries ?? 0,
       };
       trGenRef.current += 1;
       const gen = trGenRef.current;
@@ -2286,6 +2307,27 @@ export default function Page() {
           trStreamRef.current.has(tabId)
         )
           return;
+        // RELOADFIX-RETRY (3 Des 2026): jawaban collect di halaman
+        // BESAR bisa melewati 10 dtk padahal shim hidup — load via
+        // proxy + parse ~975 KB + walk ~8rb teks (probe: jawaban tiba
+        // +6,8 dtk; clean1/clean2: timeout +11 dtk lalu mode mati,
+        // 0 request pasca-reload, h1 tetap Inggris). JANGAN langsung
+        // matikan mode; kirim ulang collect-nya (maks 2x = 3 percobaan,
+        // 30 dtk) sebelum menyerah. Bila shim memang tidak ada, tetap
+        // berakhir jujur di bawah (mode OFF + toast yang sama).
+        const retries = pending.collectRetries ?? 0;
+        if (retries < 2) {
+          const retryFrame = iframeRefs.current[tabId] ?? null;
+          if (retryFrame) {
+            requestPageTranslateCollect(tabId, retryFrame, {
+              recollect: pending.recollect,
+              zeroStreak: pending.zeroStreak,
+              retriedEmpty: pending.retriedEmpty,
+              collectRetries: retries + 1,
+            });
+            return;
+          }
+        }
         setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
         // P2: bedakan alasan — ini timeout/shim tidak menjawab, bukan
         // "halaman tanpa teks" (itu toast lain di handler collect).
@@ -2583,6 +2625,12 @@ export default function Page() {
         return JUNK_OUTPUT_PHRASES.some((p) => lower.includes(p));
       };
       let done = done0;
+      // G2-FIX (4 Des 2026): patokan apply RONDE INI — hitungan apply
+      // nyata (trDocAppliedRef) saat run ini mulai. hasRealApply di
+      // blok toast akhir memakai selisih terhadap patokan ini, bukan
+      // nilai kumulatif dokumen (lihat TRACE §2.2: ronde uniq=0 lolos
+      // lewat ~5.876 apply dokumen lama dan mengklaim sukses palsu).
+      const applied0 = trDocAppliedRef.current.get(tabId) ?? 0;
       // FIX5 (b): penghitung progres yang jujur.
       // - totalRun: total BERJALAN — tumbuh saat teks baru masuk lewat
       //   antrean (observer more:true) selama run; total parameter
@@ -2911,6 +2959,25 @@ export default function Page() {
             uniq.push(u);
           }
           u.ids.push(it.id);
+        }
+        // RELOADFIX-EXAM (3 Des 2026): teks tanpa huruf apa pun (jam
+        // "14:28", angka "0 / 3", simbol "…") tidak bisa diterjemahkan
+        // — tandai dikenal tanpa fetch. Tanpa ini, timer ujian yang
+        // berdetak tiap detik membuat tiap siklus recollect/fetch
+        // mengirim request baru untuk nilai jam yang baru, membakar
+        // bucket route (30/menit) + kuota upstream, sehingga soal baru
+        // ikut kena 429 (exam4: 86 request, 8× 429). \p{L} = huruf
+        // Unicode apa pun, jadi teks CJK/Arab tetap di-fetch normal.
+        for (let i = uniq.length - 1; i >= 0; i--) {
+          if (!/\p{L}/u.test(uniq[i].text)) {
+            let ks = trDoneTextsRef.current.get(tabId);
+            if (!ks) {
+              ks = new Set<string>();
+              trDoneTextsRef.current.set(tabId, ks);
+            }
+            ks.add(uniq[i].text);
+            uniq.splice(i, 1);
+          }
         }
         if (uniq.length === 0) return "ok";
         const preTranslated: Uniq[] = [];
@@ -3370,14 +3437,33 @@ export default function Page() {
         // sekali di dokumen ini, tampilkan toast jujur — collect ulang
         // dijadwalkan lewat recollect afterStream, bukan klaim sukses.
         const appliedThisDoc = trDocAppliedRef.current.get(tabId) ?? 0;
-        const hasRealApply = done > done0 || appliedThisDoc > 0;
+        // G2-FIX (4 Des 2026): hasRealApply RONDE INI SAJA — apply
+        // yang terjadi selama run ini (done naik, atau
+        // trDocAppliedRef naik sejak applied0). Nilai kumulatif
+        // dokumen TIDAK BOLEH lagi menjadi bukti sukses sendirian:
+        // ronde recollect uniq=0 (0 apply, 0 fetch) lolos lewat
+        // ~5.876 apply dokumen lama dan menembak toast sukses palsu
+        // (TRACE §2.2). `docApplied` di bawah adalah syarat TAMBAHAN
+        // yang terpisah dan aman: dokumen INKARNASI INI sudah pernah
+        // diterapkan — berlaku untuk ronde quiet recollect pada halaman
+        // yang memang sudah lengkap, dan untuk collect ulang navigasi
+        // SPA yang semua teksnya sudah dikenal (shim menerapkan ulang
+        // dari __trByOriginal; ronde itu sendiri menerapkan 0 teks).
+        // Nilainya TIDAK PERNAH basi lintas reload: direset saat klik
+        // Muat ulang (reloadActive) dan saat collect dokumen baru
+        // (requestPageTranslateCollect, isNewDoc); dan blok ini sudah
+        // dijaga `if (isStale()) return;` di atas, jadi ronde
+        // gelandangan dari dokumen lama tidak pernah sampai ke sini.
+        const appliedThisRound = appliedThisDoc - applied0;
+        const hasRealApply = done > done0 || appliedThisRound > 0;
+        const docApplied = appliedThisDoc > 0;
         if (!hardStopShown && !opts?.quiet) {
           if (failedTotal > 0 && !opts?.followUp)
             showFinalTranslateToast(
               `Sebagian teks gagal diterjemahkan — ${failedTotal} teks dibiarkan aslinya`,
             );
           else if (!opts?.followUp)
-            if (hasRealApply)
+            if (hasRealApply || docApplied)
               showFinalTranslateToast("Halaman diterjemahkan");
             else
               showFinalTranslateToast(
@@ -3393,7 +3479,7 @@ export default function Page() {
             showFinalTranslateToast(
               `Sebagian teks gagal diterjemahkan — ${failedTotal} teks dibiarkan aslinya`,
             );
-          else if (hasRealApply)
+          else if (hasRealApply || docApplied)
             showFinalTranslateToast("Halaman diterjemahkan");
           else
             showFinalTranslateToast(
@@ -3781,6 +3867,23 @@ export default function Page() {
         requestId: ++trRequestIdRef.current,
       });
       setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
+      // RELOADFIX-EXAM (3 Des 2026): cerminkan enabled:false secara
+      // sinkron juga (pasangan pre-seed ON di bawah) supaya run yang
+      // masih jalan mati segera lewat isStale, bukan menunggu flush
+      // useEffect.
+      trPageRef.current = {
+        ...trPageRef.current,
+        [tabId]: {
+          ...(trPageRef.current[tabId] ?? {
+            enabled: false,
+            done: 0,
+            total: 0,
+          }),
+          enabled: false,
+          done: 0,
+          total: 0,
+        },
+      };
       showToast("Terjemahan dimatikan — teks asli dikembalikan");
       // OCR manual tetap menyala: restore ikut menghapus overlay OCR —
       // jalankan lagi OCR saja (diam-diam) supaya overlay kembali
@@ -3795,6 +3898,28 @@ export default function Page() {
     }
     setTrOcrEntry(tabId, { suppressed: false });
     setTrPageEntry(tabId, { enabled: true, done: 0, total: 0 });
+    // RELOADFIX-EXAM (3 Des 2026, video user 21:06 WIB): cerminkan
+    // enabled:true ke trPageRef secara SINKRON. setTrPageEntry lewat
+    // React state + useEffect — bila shim menjawab collect dalam
+    // <1 frame (halaman kecil seperti ujian: 28 item, jawab <1 mdtk),
+    // run pertama membaca enabled=false dari trPageRef dan mati
+    // stillborn (isStale), sehingga fitur bergantung pada recollect
+    // 2 dtk — dan bila recollect itu gagal, timeout 10 dtk mematikan
+    // mode ("shim tidak menjawab"). Pre-seed ini idempotent: useEffect
+    // menimpa dengan nilai state yang sama saat render berikut.
+    trPageRef.current = {
+      ...trPageRef.current,
+      [tabId]: {
+        ...(trPageRef.current[tabId] ?? {
+          enabled: false,
+          done: 0,
+          total: 0,
+        }),
+        enabled: true,
+        done: 0,
+        total: 0,
+      },
+    };
     // FIX2: sticky selama menunggu collect — toast 1,8 dtk lama bisa
     // habis sebelum walk collect halaman besar kembali, menyisakan
     // layar diam; toast progres (sticky juga) menggantikannya begitu
@@ -4410,6 +4535,7 @@ export default function Page() {
             zeroStreak: pending.zeroStreak,
             retriedEmpty: pending.retriedEmpty,
             freshSeen: 0,
+            applied0: trDocAppliedRef.current.get(senderId) ?? 0,
           };
           trStreamRef.current.set(senderId, stream);
           if (items.length === 0) {
@@ -4485,7 +4611,23 @@ export default function Page() {
             if (!st || st.requestId !== streamRequestId) return;
             trStreamRef.current.delete(senderId);
             if (st.recollect) {
-              if ((st.freshSeen ?? 0) === 0) {
+              // RELOADFIX-SPIN (3 Des 2026): berhenti juga bila siklus
+              // ini tidak menerapkan apa pun — teks "baru" yang tidak
+              // pernah bisa di-apply (mis. metadata COinS di atribut
+              // title Wikipedia: freshSeen=1 selamanya, done tidak
+              // pernah naik) membuat recollect berputar tanpa henti
+              // dan toast akhir di-re-arm tiap ~2 dtk. Patokan =
+              // trDocAppliedRef (hanya naik lewat applyUniq parent;
+              // tidak disentuh shim). Teks yang gagal fetch (429)
+              // tetap punya kesempatan: retry di dalam run + 2 siklus
+              // no-progress sebelum berhenti, dan observer tetap
+              // menerjemahkan konten baru lewat followUp.
+              const appliedThisCycle =
+                (trDocAppliedRef.current.get(senderId) ?? 0) -
+                (st.applied0 ?? 0);
+              const noProgress =
+                (st.freshSeen ?? 0) === 0 || appliedThisCycle <= 0;
+              if (noProgress) {
                 const streak = (st.zeroStreak ?? 0) + 1;
                 // RELOADFIX (3 Des 2026): JANGAN tulis done = total di
                 // sini — recollect tanpa teks baru bukan bukti semua
@@ -5424,6 +5566,36 @@ export default function Page() {
   );
 
   const reloadActive = useCallback(() => {
+    // G2-FIX (4 Des 2026): reload = dokumen lama MATI SEKARANG.
+    // Batalkan state terjemah SEGERA saat klik — JANGAN menunggu
+    // onLoad dokumen baru (~+4–6 dtk). Tanpa ini ada jendela
+    // pasca-klik di mana state dokumen lama masih hidup:
+    //  (A) toast sukses 6 dtk dari ronde recollect pra-reload masih
+    //      tampil sementara h1 baru masih Inggris (toast hidup di DOM
+    //      parent, tidak ikut reload iframe) — TRACE §2;
+    //  (B) ronde gelandangan yang dimulai pra-reload menyelesaikan
+    //      RUN-END + toast sukses sesudah klik — isStale() baru benar
+    //      saat onLoad menaikkan gen (TRACE §3).
+    // Pola pembatalan = cabang OFF togglePageTranslate di atas
+    // (minus restore + minus matikan mode: mode TETAP ON supaya
+    // dokumen baru ikut diterjemahkan sesudah onLoad).
+    if (trPageRef.current[activeId]?.enabled) {
+      trGenRef.current += 1; // ronde lama mati lewat isStale()
+      if (trPendingRef.current?.tabId === activeId)
+        trPendingRef.current = null;
+      trStreamRef.current.delete(activeId);
+      trQueueRef.current.delete(activeId);
+      trAfterRunRef.current.delete(activeId);
+      trCollectDocRef.current.delete(activeId);
+      trDoneTextsRef.current.delete(activeId);
+      trFailedTextsRef.current.delete(activeId);
+      trDocAppliedRef.current.delete(activeId);
+      if (trRecollectTimerRef.current !== undefined) {
+        window.clearTimeout(trRecollectTimerRef.current);
+        trRecollectTimerRef.current = undefined;
+      }
+      hideToast();
+    }
     // Reload = dokumen baru: cap mode saat ini ke URL-nya.
     desktopStampRef.current = desktopMode;
     // FIX-HISTORY-BACK: the tab's stored `src` may be stale after
@@ -5477,7 +5649,7 @@ export default function Page() {
         };
       }),
     );
-  }, [activeId, desktopMode]);
+  }, [activeId, desktopMode, hideToast]);
 
   /** G-04: tombol Back/Forward parent — traverse NATIVE history iframe
    *  (contentWindow.history.back()/forward()), TEPAT SATU langkah joint.
@@ -6234,6 +6406,24 @@ export default function Page() {
                       trPendingRef.current?.tabId === tab.id ||
                       trStreamRef.current.has(tab.id);
                     if (!(sameDoc && runActive)) {
+                      // G2-FIX (4 Des 2026): dokumen BARU — toast dari
+                      // dokumen lama tidak boleh menyeberangi batas
+                      // ini (mekanisme A juga lewat navigasi, bukan
+                      // hanya tombol Muat ulang; dan menutup ronde
+                      // gelandangan yang sempat menembak toast sukses
+                      // sebelum collect baru menaikkan gen). Hanya
+                      // sembunyikan bila yang tampil MEMUNGKINKAN toast
+                      // akhir terjemah (tercatat <6 dtk lalu = masa
+                      // tampilnya) atau toast progres run lama yang
+                      // masih jalan (runner/stream aktif): toast sticky
+                      // "Menerjemahkan halaman…" dari toggle saat
+                      // collect masih pending TIDAK disentuh.
+                      if (
+                        Date.now() - trFinalToastAtRef.current < 6000 ||
+                        trRunnerActiveRef.current.has(tab.id) ||
+                        trStreamRef.current.has(tab.id)
+                      )
+                        hideToast();
                       setTrPageEntry(tab.id, { done: 0, total: 0 });
                       requestPageTranslateCollect(tab.id, frame);
                     }

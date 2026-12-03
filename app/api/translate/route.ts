@@ -489,6 +489,36 @@ const ID_STRONG_WORDS = new Set([
  * kata itu saja — "Email me the report" tetap diterjemahkan normal
  * karena bukan teks satu kata. */
 const ID_SINGLE_LOANWORDS = new Set(["email"]);
+/* Kata fungsi Inggris — TIDAK ada yang merupakan kata Indonesia, jadi
+ * kemunculannya membuktikan ada klausa Inggris. Dipakai looksMixedEnglish
+ * (di bawah) untuk teks CAMPURAN: soal ujian Inggris yang diberi glos
+ * Indonesia dalam kurung, mis. "The past tense (bentuk lampau) of
+ * "buy" is …" — deteksi Google (sl=auto) tertipu glos itu dan
+ * mengembalikan lang="id", sehingga teks di-skip dan soal tetap Inggris
+ * (video user 21:06 WIB 3 Des 2026: soal itu persis yang "gabisa").
+ * Ambang >= 2 supaya satu kata serapan tidak memicu (mis. "Email me
+ * the report" sudah terdeteksi "en" oleh Google; "Login dengan Google"
+ * tidak mengandung satu pun kata di daftar ini). */
+const EN_FUNCTION_WORDS = new Set([
+  "the", "is", "are", "was", "were", "be", "been", "being", "am",
+  "of", "to", "a", "an", "and", "or", "but", "in", "on", "for",
+  "with", "by", "at", "from", "as",
+  "he", "she", "it", "they", "we", "you", "this", "that", "these",
+  "those", "what", "which", "when", "where", "who", "whom", "whose",
+  "why", "how", "do", "does", "did", "have", "has", "had", "will",
+  "would", "can", "could", "should", "not", "no", "every", "each",
+  "some", "any", "all", "my", "your", "his", "her", "their", "our",
+]);
+function looksMixedEnglish(text: string): boolean {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z\s']/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  let n = 0;
+  for (const w of words) if (EN_FUNCTION_WORDS.has(w)) n++;
+  return n >= 2;
+}
 function looksIndonesian(text: string): boolean {
   const words = text
     .toLowerCase()
@@ -651,6 +681,15 @@ async function translateGoogle(
   // Pijar sebagian besar memang Indonesia). Hanya bila sl=auto —
   // bila pemanggil menegaskan sl=en, data[2] bukan hasil deteksi.
   if (sl === "auto" && detected.toLowerCase() === "id") {
+    // KECUALI teks campuran (looksMixedEnglish): deteksi Google tertipu
+    // glos Indonesia di dalam kalimat Inggris ("The past tense (bentuk
+    // lampau) of "buy" is …" terdeteksi "id") — ulangi dengan sl=en
+    // agar bagian Inggris diterjemahkan; glos Indonesianya dipertahankan
+    // Google apa adanya. Tanpa ini soal ujian itu di-skip permanen
+    // (skipped:true, di-cache) dan tidak pernah berubah ke Indonesia.
+    if (looksMixedEnglish(text)) {
+      return translateGoogle(text, "en", client);
+    }
     return { translated: text, sourceLang: "id", skipped: true };
   }
   return { translated, sourceLang: detected || sl, skipped: false };
