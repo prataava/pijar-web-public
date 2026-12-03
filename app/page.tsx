@@ -614,9 +614,12 @@ function IconTranslate() {
   );
 }
 /** Label sumber terjemahan untuk footer sheet (nilai `source` dari
- *  /api/translate: "google-gtx" | "mymemory" | "mixed"). */
+ *  /api/translate: "google-gtx" | "mymemory" | "google-dict" | "mixed").
+ *  "google-dict" = mesin ketiga (item 5, Des 2026): kamus Google — tetap
+ *  berlabel "Google Translate", bukan string mentah. */
 function translateSourceLabel(source: string): string {
   if (source === "google-gtx") return "Google Translate";
+  if (source === "google-dict") return "Google Translate";
   if (source === "mymemory") return "MyMemory";
   if (source === "mixed") return "Google Translate dan MyMemory";
   return source ? source : "penerjemah otomatis";
@@ -706,6 +709,14 @@ export default function Page() {
   const [menuOpen, setMenuOpen] = useState(false);
   /* FILE-VAULT: awal — state popup Simpanan File & Foto */
   const [vaultOpen, setVaultOpen] = useState(false);
+  /* Mirror ref vaultOpen untuk listener keydown (pola sama seperti
+     shortcutsOpenRef di bawah): closure listener Esc Chrome-hidden
+     hanya di-re-register saat chromeHidden berubah, jadi tanpa ref
+     ini ia membaca vaultOpen basi. */
+  const vaultOpenRef = useRef(false);
+  useEffect(() => {
+    vaultOpenRef.current = vaultOpen;
+  }, [vaultOpen]);
   /* FILE-VAULT: akhir */
 
   /* SHORTCUT-MAP: awal — state panel "Pintasan keyboard" (daftar semua
@@ -807,8 +818,13 @@ export default function Page() {
    *  dalam web via relay. Sumber seleksi: shim postMessage
    *  `pijar-selection` (jalur utama) + poll fallback 300 ms yang membaca
    *  getSelection() iframe aktif langsung (same-origin). Bubble HANYA
-   *  tampil bila sheet tertutup; menutup sheet memunculkan lagi bubble
-   *  bila seleksi masih ada (poll yang mengembalikannya). */
+   *  tampil bila sheet tertutup. SETIAP aksi gelembung (Salin / Cari di
+   *  Google / Terjemah / ChatGPT) menutup gelembung DAN menghapus
+   *  seleksi di iframe (clearFrameSelection) — jadi menutup sheet TIDAK
+   *  lagi memunculkan kembali gelembung; gelembung baru hanya muncul
+   *  bila user menyeleksi teks lagi. Perilaku lama (seleksi dibiarkan,
+   *  gelembung bangkit lagi sesudah sheet ditutup) terbukti jadi bug
+   *  "nge-stay" di uji ulang 3 Des 2026 (item 1) — jangan dikembalikan. */
   type SelRect = {
     left: number;
     top: number;
@@ -864,6 +880,67 @@ export default function Page() {
   // Cache klien teks-asli -> terjemahan (pola cache gsearch) supaya
   // navigasi ulang / node berulang tidak mem-fetch ulang.
   const trCacheRef = useRef(new Map<string, string>());
+  // PACER terjemah (DESAIN §D4a, 3 Des 2026): token bucket SATU untuk
+  // SEMUA POST /api/translate dari halaman ini (teks halaman + OCR +
+  // seleksi). Kapasitas 6 (burst), isi ulang 1 token per 2,5 dtk =
+  // 24 req/menit — margin 20% di bawah limiter route (30/menit),
+  // supaya laju kirim tidak pernah bisa menabrak limiter sendiri.
+  // Batch pertama viewport boleh lewat tanpa token (1 token gratis
+  // di awal run) supaya first-visible tidak tertunda pacer.
+  const TR_BUCKET_CAPACITY = 6;
+  const TR_REFILL_MS = 2500;
+  const trBucketRef = useRef({ tokens: TR_BUCKET_CAPACITY, updatedAt: Date.now() });
+  // Antrean item per tab untuk runner terjemah halaman yang sedang
+  // aktif (streaming collect §D7/§13): chunk collect susulan masuk
+  // belakang antrean, follow-up observer (more:true) masuk depan.
+  const trQueueRef = useRef(new Map<string, { id: string; text: string }[]>());
+  // Runner terjemah halaman yang sedang aktif per tab (satu runner
+  // per tab; chunk/follow-up yang datang saat runner aktif masuk
+  // antrean, bukan runner baru).
+  const trRunnerActiveRef = useRef(new Set<string>());
+  // Collect yang masih mengalir (chunk belum lengkap) per tab:
+  // requestId + total + freshSeen + flag recollect/zeroStreak untuk
+  // keputusan recollect sesudah runner selesai.
+  const trStreamRef = useRef(
+    new Map<
+      string,
+      {
+        requestId: number;
+        total: number;
+        received: number;
+        open: boolean;
+        recollect?: boolean;
+        zeroStreak?: number;
+        retriedEmpty?: boolean;
+        freshSeen: number;
+      }
+    >(),
+  );
+  // Callback yang dijalankan sesudah runner aktif tab itu selesai
+  // (mis. keputusan recollect untuk stream yang itemnya dikonsumsi
+  // runner lain yang sedang jalan).
+  const trAfterRunRef = useRef(new Map<string, Array<() => void>>());
+  // Antrean OCR per tab (DESAIN §D5): hasil OCR yang datang saat
+  // run teks aktif ditahan di sini, dikuras sesudah teks selesai
+  // (maks 10 gambar pertama per kurasan).
+  const trOcrQueueRef = useRef(
+    new Map<
+      string,
+      Array<{
+        tabId: string;
+        frame: HTMLIFrameElement | null;
+        requestId: number;
+        imageId: string;
+        lines: {
+          text: string;
+          conf: number;
+          bbox: { x0: number; y0: number; x1: number; y1: number };
+          imgW: number;
+          imgH: number;
+        }[];
+      }>
+    >(),
+  );
   const trRequestIdRef = useRef(0);
   // Collect yang sedang ditunggu balasannya dari shim tab aktif.
   // recollect: collect ulang terjadwal (teks baru pasca-apply);
@@ -876,18 +953,26 @@ export default function Page() {
     zeroStreak?: number;
     retriedEmpty?: boolean;
   } | null>(null);
-  // Akumulasi chunk collect (P0): shim mengirim per 200 item; parent
-  // TIDAK boleh membuang chunk ke-2 dst — diakumulasi per requestId
-  // sampai done >= total baru runner jalan sekali.
-  const trAccumRef = useRef<{
-    tabId: string;
-    requestId: number;
-    items: { id: string; text: string }[];
-    total: number;
-  } | null>(null);
+  // FIX2 (item 3): dokumen yang terakhir dikirimi collect per tab —
+  // identitas dokumen untuk membedakan "load event terlambat dari
+  // dokumen yang SAMA" (collect susulan harus dilewati: run sudah
+  // jalan) dari "dokumen BARU" (navigasi penuh — collect ulang perlu).
+  // contentDocument berganti tiap dokumen baru, tetap sama selama
+  // dokumen yang sama selesai dimuat.
+  const trCollectDocRef = useRef(new Map<string, Document | null>());
   // Teks asli yang sudah diterjemahkan per tab — dipakai re-collect
   // untuk membedakan teks BARU dari yang sudah dikenal.
   const trDoneTextsRef = useRef(new Map<string, Set<string>>());
+  // FIX3 (item 3): teks yang GAGAL diterjemahkan per tab (teks asli
+  // -> jumlah id/node) — gagal batch maupun failed:true dari partial
+  // budget-cut. Dipakai (a) toast akhir yang jujur LINTAS ronde:
+  // recollect tidak boleh mengklaim "Halaman diterjemahkan" selama
+  // masih ada teks gagal (gate run 3: klaim sukses padahal 12%
+  // paragraf masih Inggris); dan (b) retry: teks gagal dihapus dari
+  // trDoneTextsRef di akhir run supaya recollect berikutnya bisa
+  // mencoba lagi. Dibersihkan saat toggle OFF / restore / dokumen
+  // baru (lihat requestPageTranslateCollect).
+  const trFailedTextsRef = useRef(new Map<string, Map<string, number>>());
   // PERF-SATSET: teks yang SEDANG di-fetch runner (per tab tidak
   // dibedakan — satu run aktif per tab; dibersihkan di finally
   // runner). Collect-more observer yang mengirim teks ini diabaikan
@@ -924,6 +1009,19 @@ export default function Page() {
   const trGenRef = useRef(0);
   const [selBubble, setSelBubble] = useState<SelBubble | null>(null);
   const selBubbleRef = useRef<SelBubble | null>(null);
+  // Ref elemen gelembung + setengah lebar TERUKUR (dipakai koreksi
+  // posisi — lihat placeSelBubble + layout effect di bawah): lebar
+  // asli gelembung ~360px desktop / ~306px HP, bukan ~400px seperti
+  // perkiraan HALF_W lama, jadi clamp perkiraan saja bisa mendorong
+  // gelembung keluar layar di HP sempit (tombol kanan terpotong).
+  // Ref jendela popup ChatGPT (dipakai ulang): window.open bernama
+  // saja tidak cukup — bila navigasi popup gagal (error page), nama
+  // jendela hilang dan klik berikutnya membuka popup baru lagi
+  // (terbukti di uji ulang sandbox 3 Des 2026: 10 klik = 10 popup).
+  // Dengan ref, klik berikutnya cukup memfokuskan jendela yang sama.
+  const chatgptWinRef = useRef<Window | null>(null);
+  const bubbleElRef = useRef<HTMLDivElement | null>(null);
+  const bubbleHalfWRef = useRef<number | null>(null);
   const [gsheet, setGsheet] = useState<GSheet | null>(null);
   const gsheetRef = useRef<GSheet | null>(null);
   const [gsheetKey, setGsheetKey] = useState(0);
@@ -1451,11 +1549,46 @@ export default function Page() {
   }, []);
 
   // Toast singkat (salin alamat, toggle mode desktop, ...).
-  const showToast = useCallback((msg: string) => {
+  // sticky (DESAIN §D6.2): toast progres selama run terjemah — tanpa
+  // timer 1.800 ms, hanya hilang saat showToast lain dipanggil atau
+  // hideToast eksplisit. Toast final memakai mode normal.
+  const showToast = useCallback((msg: string, opts?: { sticky?: boolean }) => {
     setToast(msg);
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 1800);
+    toastTimer.current = null;
+    if (!opts?.sticky) {
+      toastTimer.current = window.setTimeout(() => setToast(null), 1800);
+    }
   }, []);
+
+  // PACER terjemah (DESAIN §D4a): tunggu sampai 1 token tersedia lalu
+  // ambil. false = dibatalkan (isStale) saat menunggu. Token dihitung
+  // fraksional supaya isi ulang 1/2,5 dtk akurat.
+  const acquireTranslateToken = useCallback(
+    async (isStale?: () => boolean): Promise<boolean> => {
+      for (;;) {
+        const now = Date.now();
+        const b = trBucketRef.current;
+        const refilled = Math.min(
+          TR_BUCKET_CAPACITY,
+          b.tokens + (now - b.updatedAt) / TR_REFILL_MS,
+        );
+        b.tokens = refilled;
+        b.updatedAt = now;
+        if (b.tokens >= 1) {
+          b.tokens -= 1;
+          return true;
+        }
+        const waitMs = Math.max(
+          50,
+          Math.ceil((1 - b.tokens) * TR_REFILL_MS),
+        );
+        await new Promise((r) => window.setTimeout(r, waitMs));
+        if (isStale?.()) return false;
+      }
+    },
+    [],
+  );
 
   // GOOGLE SELECTION-SEARCH — helpers. placeSelBubble memetakan rect
   // seleksi (koordinat viewport iframe) ke koordinat viewport parent:
@@ -1469,6 +1602,21 @@ export default function Page() {
       setSelBubble(null);
     }
   }, []);
+  // Hapus seleksi di iframe aktif (dipakai SETIAP aksi gelembung —
+  // lihat komentar header GOOGLE SELECTION-SEARCH di atas). Tanpa ini,
+  // poll fallback 300 ms + laporan shim menghidupkan lagi gelembung
+  // sesudah aksi (bug "nge-stay", item 1, Des 2026): seleksi sudah
+  // dipakai (disalin / jadi kueri), jadi tidak lagi perlu dipertahankan.
+  const clearFrameSelection = useCallback(() => {
+    try {
+      iframeRefs.current[activeIdRef.current]?.contentWindow
+        ?.getSelection?.()
+        ?.removeAllRanges();
+    } catch {
+      // Cross-origin / sedang unload — gelembung sudah disembunyikan
+      // pemanggil; abaikan.
+    }
+  }, []);
   const placeSelBubble = useCallback(
     (text: string, rect: SelRect | null, frame: HTMLIFrameElement | null) => {
       if (!frame || gsheetRef.current) return;
@@ -1479,8 +1627,10 @@ export default function Page() {
       const scale = iw > 0 ? fr.width / iw : 1;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const HALF_W = 200; // setengah lebar gelembung (~400px: 4 tombol
-      // "Cari di Google" + "Salin" + "Terjemah" + "ChatGPT"); clamp di
+      const HALF_W = bubbleHalfWRef.current ?? 200; // setengah lebar
+      // gelembung — pakai hasil ukur layout effect bila sudah ada
+      // (~180px desktop / ~153px HP); 200 hanya perkiraan pertama
+      // kali, dikoreksi terukur sesudah render (lihat bawah). Clamp di
       // bawah tetap menjaga gelembung muat di layar HP (max-width CSS
       // 100vw-16px + tombol mengecil di layar <=480px).
       const H = 46;
@@ -1513,11 +1663,12 @@ export default function Page() {
       const q = query.replace(/\s+/g, " ").trim().slice(0, 500);
       if (!q) return;
       hideSelBubble();
+      clearFrameSelection();
       setGsearch(null);
       setGsheetKey((k) => k + 1);
       setGsheet({ query: q, state: "open", mode: "search" });
     },
-    [hideSelBubble],
+    [hideSelBubble, clearFrameSelection],
   );
   // TERJEMAH SELEKSI: buka sheet yang sama dalam mode "translate" —
   // fetch-nya di effect di bawah (pola gsearch: stamp gsheetKey cegah
@@ -1527,11 +1678,12 @@ export default function Page() {
       const q = text.replace(/\s+/g, " ").trim().slice(0, 500);
       if (!q) return;
       hideSelBubble();
+      clearFrameSelection();
       setTsel(null);
       setGsheetKey((k) => k + 1);
       setGsheet({ query: q, state: "open", mode: "translate" });
     },
-    [hideSelBubble],
+    [hideSelBubble, clearFrameSelection],
   );
   const copyText = useCallback(async (text: string) => {
     try {
@@ -1555,17 +1707,29 @@ export default function Page() {
     const text = selBubbleRef.current?.text ?? "";
     if (!text) return;
     await copyText(text);
+    // Tutup gelembung + hapus seleksi: tanpa ini gelembung nge-stay
+    // (seleksi masih ada, poll 300 ms menampilkannya terus) — bug
+    // "nge-stay" item 1, Des 2026.
+    hideSelBubble();
+    clearFrameSelection();
     showToast("Disalin");
-  }, [copyText, showToast]);
-  // TANYA CHATGPT (Des 2026): salin soal lalu buka ChatGPT di browser
-  // asli (window.open). Rute tab-dalam-web (/web/chatgpt.com) TERBUKTI
-  // tidak bisa dipakai: beranda ChatGPT memang tampil di frame (relay
-  // menghapus frame-ancestors), tapi kirim pesan tidak pernah jalan —
-  // 3x percobaan staging (klik tombol kirim, DOM click, Enter) tetap
-  // di beranda tanpa jawaban, dan modul octane-signal-bootstrap gagal
+  }, [copyText, hideSelBubble, clearFrameSelection, showToast]);
+  // TANYA CHATGPT (Des 2026): salin soal lalu buka ChatGPT sebagai
+  // jendela POPUP (bukan tab baru — permintaan user 3 Des 2026).
+  // window.open dengan fitur ukuran (width/height) + nama jendela
+  // "chatgpt-popup": browser membuka jendela popup terpisah; ketuk
+  // berikutnya memakai lagi jendela yang sama (tidak menumpuk tab).
+  // Rute tab-dalam-web (/web/chatgpt.com) TERBUKTI tidak bisa dipakai:
+  // beranda ChatGPT memang tampil di frame (relay menghapus
+  // frame-ancestors), tapi kirim pesan tidak pernah jalan — 3x
+  // percobaan staging (klik tombol kirim, DOM click, Enter) tetap di
+  // beranda tanpa jawaban, dan modul octane-signal-bootstrap gagal
   // dimuat lewat relay. ChatGPT juga tidak punya parameter URL pengisi
   // prompt, dan iframe lintas-origin tidak bisa mengetik ke dalamnya —
   // jadi soal sampai lewat clipboard + satu kali tempel oleh user.
+  // JANGAN embed ChatGPT di iframe/popup dalam web — display-only.
+  // Bila popup diblokir browser (window.open mengembalikan null),
+  // toast jujur: soal tetap tersalin, user membuka chatgpt.com manual.
   const openChatGPT = useCallback(async () => {
     const text = selBubbleRef.current?.text ?? "";
     if (!text) return;
@@ -1575,17 +1739,48 @@ export default function Page() {
     // memunculkan lagi gelembungnya (poll hanya mengatur, tidak pernah
     // menghapus; shim mengirim pijar-selection kosong saat seleksi
     // dibatalkan). Teks sudah disalin, jadi seleksi tidak lagi perlu.
-    try {
-      iframeRefs.current[activeIdRef.current]?.contentWindow
-        ?.getSelection?.()
-        ?.removeAllRanges();
-    } catch {
-      // Cross-origin / sedang unload — gelembung sudah disembunyikan
-      // di atas; abaikan.
+    clearFrameSelection();
+    // Pakai lagi jendela popup yang masih hidup (jangan menumpuk satu
+    // popup per ketuk) — cukup difokuskan, soal baru sudah disalin.
+    const prev = chatgptWinRef.current;
+    if (prev && !prev.closed) {
+      try {
+        prev.focus();
+      } catch {
+        // Fokus lintas origin gagal — abaikan, jendela sudah ada.
+      }
+      showToast("Soal disalin — tempel di ChatGPT");
+      return;
     }
-    window.open("https://chatgpt.com", "_blank", "noopener");
-    showToast("Soal disalin — tempel di ChatGPT");
-  }, [copyText, hideSelBubble, showToast]);
+    const w = 480;
+    const h = 700;
+    const left = Math.max(0, Math.round((window.innerWidth - w) / 2));
+    const top = Math.max(0, Math.round((window.innerHeight - h) / 2));
+    // JANGAN pakai "noopener" di string fitur: sesuai spesifikasi,
+    // window.open dengan noopener SELALU mengembalikan null — padahal
+    // null itulah penanda popup diblokir di bawah, jadi toast akan
+    // selalu (salah) bilang diblokir dan nama jendela tidak dipakai
+    // ulang (terbukti di uji ulang 3 Des 2026: 10 klik = 10 popup).
+    // Sebagai gantinya, putuskan opener secara eksplisit sesudah
+    // jendela berhasil dibuka (properti opener bisa ditulis lintas
+    // origin) — popup tetap tidak bisa mengakses halaman ini.
+    const win = window.open(
+      "https://chatgpt.com",
+      "chatgpt-popup",
+      `width=${w},height=${h},left=${left},top=${top}`,
+    );
+    if (win) {
+      chatgptWinRef.current = win;
+      try {
+        win.opener = null;
+      } catch {
+        // Lintas origin — abaikan, jendela sudah terbuka.
+      }
+      showToast("Soal disalin — tempel di ChatGPT");
+    } else {
+      showToast("Popup diblokir — soal sudah disalin, buka chatgpt.com");
+    }
+  }, [copyText, hideSelBubble, clearFrameSelection, showToast]);
   // Salin hasil terjemahan seleksi dari sheet mode "translate"
   // (pola clipboard yang sama seperti copySelection di atas).
   const copyTranslation = useCallback(async () => {
@@ -1738,9 +1933,18 @@ export default function Page() {
     [],
   );
   // Minta shim tab mengumpulkan text node halaman (action "collect").
-  // Timeout 4 dtk: halaman tanpa shim / shim lama tidak pernah
-  // membalas — matikan lagi mode terjemah tab itu + toast, jangan
-  // gantung di "Menerjemahkan…".
+  // Timeout 10 dtk (FIX2, 3 Des 2026 — dulu 4 dtk): shim hanya membalas
+  // SESUDAH __trCollect() selesai — walk sinkron seluruh DOM dengan 2
+  // forced-layout read per node (visible + viewport). Di halaman besar
+  // (7.214 item) yang dipicu <1 dtk sesudah load, walk itu bisa melewati
+  // 4 dtk padahal shim hidup (teramati 1x di probe ronde 1); 10 dtk
+  // memberi ruang untuk walk besar sambil tetap gagal-cepat bila halaman
+  // memang tanpa shim. Shim disuntik sebagai <script src> sinkron tepat
+  // sesudah <head> (lib/proxy.ts), jadi listener-nya sudah terpasang
+  // sebelum body di-parse — "shim belum termuat" BUKAN penyebabnya.
+  // Toast awal dibuat sticky di togglePageTranslate supaya masa tunggu
+  // collect tidak diam (toast 1,8 dtk lama habis sebelum collect kembali).
+  const COLLECT_TIMEOUT_MS = 10_000;
   const requestPageTranslateCollect = useCallback(
     (
       tabId: string,
@@ -1752,6 +1956,16 @@ export default function Page() {
       },
     ) => {
       if (!frame) return;
+      // FIX2 (item 3): catat dokumen yang dikirimi collect — dipakai
+      // handler onLoad / navigasi SPA untuk membedakan dokumen yang
+      // sama (lewati collect susulan) dari dokumen baru (collect ulang).
+      // FIX3 (item 3): dokumen BARU juga mereset daftar teks gagal —
+      // kegagalan halaman lama tidak boleh menodai toast halaman baru
+      // (store ini kunci per teks, bukan per dokumen).
+      const prevDoc = trCollectDocRef.current.get(tabId);
+      if (prevDoc && prevDoc !== frame.contentDocument)
+        trFailedTextsRef.current.delete(tabId);
+      trCollectDocRef.current.set(tabId, frame.contentDocument);
       const requestId = ++trRequestIdRef.current;
       trPendingRef.current = {
         tabId,
@@ -1773,13 +1987,32 @@ export default function Page() {
           return;
         if (trGenRef.current !== gen) return;
         trPendingRef.current = null;
-        if (trAccumRef.current?.requestId === requestId)
-          trAccumRef.current = null;
+        const st = trStreamRef.current.get(tabId);
+        if (st && st.requestId === requestId) trStreamRef.current.delete(tabId);
+        // FIX2 (item 3): timeout ini JANGAN mematikan mode bila run /
+        // stream masih hidup untuk tab ini. Akar race yang teramati
+        // (trigger <1 dtk sesudah page load, dibuktikan probe fix2-early):
+        // load event / laporan lokasi yang terlambat mengirim collect
+        // SUSULAN saat run pertama sedang jalan; collect susulan itu
+        // menaikkan trGenRef (runner lama jadi stale) dan — bila
+        // balasannya lambat/hilang (walk ulang DOM besar di main thread
+        // yang sibuk, atau pesan jatuh di pergantian dokumen) — timeoutnya
+        // mematikan mode + membunuh run yang sehat secara diam-diam
+        // (watchdog ikut terhapus di finally runner; gap null 133 dtk).
+        // Bila run/stream hidup, timeout ini palsu: diam saja, mode
+        // tetap ON, dan pemulihan jalan lewat recollect sesudah runner
+        // lama selesai (afterStream). Timeout hanya mematikan mode bila
+        // memang tidak ada run/stream — kasus shim sungguh tidak menjawab.
+        if (
+          trRunnerActiveRef.current.has(tabId) ||
+          trStreamRef.current.has(tabId)
+        )
+          return;
         setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
         // P2: bedakan alasan — ini timeout/shim tidak menjawab, bukan
         // "halaman tanpa teks" (itu toast lain di handler collect).
         showToast("Terjemahan halaman belum tersedia — shim tidak menjawab");
-      }, 4000);
+      }, COLLECT_TIMEOUT_MS);
     },
     [sendTranslateCommand, setTrPageEntry, showToast],
   );
@@ -1853,8 +2086,13 @@ export default function Page() {
   // jadi batch sekuensial 20 item = ~20x latensi per item sebelum
   // teks PERTAMA terlihat, dan total = jumlah batch x itu.
   // Yang diubah (hasil terjemahan sama, API sama, tanpa ubah route):
-  //  - batch PERTAMA kecil (5 teks unik) -> teks pertama terlihat
-  //    sesudah ~5x latensi per item, bukan ~20x;
+  //  - GELOMBANG PERTAMA: EMPAT batch kecil paralel 6+6+6+6 item
+  //    (bukan satu batch 12) dengan content-first dari shim + urutan
+  //    mesin dict-first (fastFirst) -> teks pertama terlihat sesudah
+  //    ~1 batch (~1-2 dtk saat upstream sehat, ~1,5 dtk saat
+  //    gtx/MyMemory 429), dan h1 + awal paragraf terlihat tetap masuk
+  //    jendela cepat walau chrome header/banner mendorongnya keluar
+  //    dari 12 item pertama (FIX-FV, FIRST-VISIBLE.md);
   //  - sisa teks dalam batch 50 item / 8.000 karakter (plafon API)
   //    dengan 4 fetch berjalan BERSAMAAN — total ~4x lebih cepat;
   //  - tiap batch diterapkan begitu fetch-nya kembali (progresif;
@@ -1872,6 +2110,47 @@ export default function Page() {
   // -> teksnya dibiarkan asli, terjemahan yang sudah diterapkan
   // dipertahankan, toast jujur di akhir ("Sebagian teks gagal…").
   // followUp (teks baru) yang gagal -> diam seperti sebelumnya.
+  // Runner batch PARALEL + progresif (DESAIN §D1–D6, 3 Des 2026 —
+  // menggantikan runner lama yang menembak tanpa pacer, tanpa timeout,
+  // dan mati pada 429 pertama):
+  //  - batch PERTAMA = viewport, kecil (12 teks / 5.000 karakter),
+  //    LEWAT TANPA TOKEN pacer -> terjemahan pertama terlihat <5 dtk;
+  //  - sisa teks dalam batch 80 item / 14.000 karakter (plafon API
+  //    baru 100/16.000), 4 fetch bersamaan, apply progresif per batch;
+  //  - batch ADAPTIF: bila satu batch butuh >15 dtk, batch berikut
+  //    40 item; bila 2 batch beruntun <8 dtk, kembali ke 80;
+  //  - teks >1.500 karakter dipecah di batas kalimat (bukan dibiarkan
+  //    Inggris seperti dulu), diterjemahkan per potongan, digabung lagi;
+  //  - fetchBatch: AbortController 60 dtk (FIX3: naik dari 30 dtk —
+  //    batch 80 item butuh ~28 dtk di server, di tepi timeout lama),
+  //    pacer token bucket,
+  //    backoff 429 (2/5/10 dtk, maks 3x, hormati Retry-After maks
+  //    10 dtk), retry 5xx/network 2x, 429 TIDAK membunuh run;
+  //  - watchdog 90 dtk REPORT-ONLY + hard stop absolut 15 menit
+  //    (FIX2, 3 Des 2026 — dulu watchdog menyetop penjadwalan;
+  //    FIX3: 10 -> 15 menit, run dingin butuh ~500-700 dtk pada
+  //    upstream terdegradasi):
+  //    laporan 90 dtk jujur tapi run LANJUT sampai antrean habis;
+  //    heartbeat progres 5 dtk + toast persen sticky
+  //    ("Menerjemahkan… 42% (296/700)") — run tidak pernah diam,
+  //    TERMASUK ronde recollect/follow-up (quiet + showProgress);
+  //    saat hard stop menyala, toast penghubung sticky
+  //    ("…Melanjutkan sisa terjemahan…") menutup jeda sampai
+  //    recollect menampilkan progresnya sendiri (FIX3);
+  //  - antrean tunggal per tab: chunk collect susulan + follow-up
+  //    observer dikonsumsi runner yang sama sampai kosong (bukan
+  //    runner baru per chunk).
+  // Gagal: batch pertama gagal SESUDAH semua retry -> perilaku lama:
+  // restore total + matikan mode + toast (pesan bedakan limiter vs
+  // mesin) — TAPI hanya ronde UTAMA. Ronde follow-up/recollect yang
+  // batch pertamanya gagal TIDAK BOLEH membuang antrean (FIX3, gate
+  // run 2: ~7.135 item hilang): batch pertama dihitung gagal lalu
+  // LANJUT ke potongan + bulk. Batch susulan / per-item gagal ->
+  // teksnya dicatat gagal lalu di-RETRY sekali di akhir run (FIX3);
+  // hanya yang masih gagal sesudah retry yang dibiarkan asli, dan
+  // toast "Halaman diterjemahkan" HANYA tampil bila 0 teks gagal
+  // tersisa (lintas ronde, trFailedTextsRef).
+  // followUp yang gagal -> diam seperti sebelumnya.
   const runPageTranslate = useCallback(
     async (
       tabId: string,
@@ -1879,19 +2158,27 @@ export default function Page() {
       items: { id: string; text: string }[],
       total: number,
       done0: number,
-      opts?: { quiet?: boolean; followUp?: boolean },
+      opts?: { quiet?: boolean; followUp?: boolean; showProgress?: boolean },
     ) => {
       const gen = trGenRef.current;
       const frame = iframeRefs.current[tabId] ?? null;
       const isStale = () =>
         trGenRef.current !== gen ||
         trPageRef.current[tabId]?.enabled !== true;
-      const FIRST_BATCH_ITEMS = 5;
-      const BULK_BATCH_ITEMS = 50;
-      const BULK_BATCH_CHARS = 8000;
+      const FIRST_BATCH_CHARS = 5000;
+      const BULK_BATCH_ITEMS = 80;
+      const BULK_BATCH_CHARS = 14000;
       const CONCURRENCY = 4;
+      const FETCH_TIMEOUT_MS = 60_000;
+      const RETRY_429_DELAYS_MS = [2000, 5000, 10000];
+      const RETRY_NET_DELAYS_MS = [2000, 5000];
+      const WATCHDOG_MS = 90_000;
+      const HEARTBEAT_MS = 5000;
+      const HARD_STOP_MS = 900_000;
+      const STREAM_WAIT_MAX_MS = 5000;
       type TranslateBatchJson = {
         status?: string;
+        code?: string;
         translations?: {
           original?: unknown;
           translated?: unknown;
@@ -1901,38 +2188,93 @@ export default function Page() {
       };
       // Dedupe per teks (urutan kemunculan pertama dipertahankan).
       type Uniq = { text: string; ids: string[] };
-      const uniq: Uniq[] = [];
-      const uniqByText = new Map<string, Uniq>();
-      for (const it of items) {
-        let u = uniqByText.get(it.text);
-        if (!u) {
-          u = { text: it.text, ids: [] };
-          uniqByText.set(it.text, u);
-          uniq.push(u);
+      type FetchBatchOk = {
+        byText: Map<string, string>;
+        failed: Set<string>;
+      };
+      type FetchBatchResult =
+        | FetchBatchOk
+        | { error: "rate_limited" | "failed" }
+        | null;
+      type RoundResult = "ok" | "failed-rate" | "failed";
+      // Potong teks panjang di batas kalimat — SALINAN splitIntoChunks /
+      // joinChunks dari app/api/translate/route.ts (sumber yang sama,
+      // supaya pemotongan + penggabungan konsisten dengan server).
+      type LongChunk = { text: string; spaceAfter: boolean };
+      const splitLongText = (text: string, limit: number): LongChunk[] => {
+        const chunks: LongChunk[] = [];
+        let rest = text;
+        while (rest.length > limit) {
+          const slice = rest.slice(0, limit);
+          let cut = -1;
+          for (let i = slice.length - 1; i >= 0; i--) {
+            const c = slice[i];
+            if (c === "." || c === "!" || c === "?" || c === "\n") {
+              if (
+                i === slice.length - 1 ||
+                slice[i + 1] === " " ||
+                slice[i + 1] === "\n"
+              ) {
+                cut = i + 1;
+                break;
+              }
+            }
+          }
+          if (cut <= 0) cut = limit;
+          const piece = rest.slice(0, cut);
+          const next = rest.slice(cut);
+          const spaceAfter =
+            /^\s/.test(next) || /[.!?]$/.test(piece.trimEnd());
+          chunks.push({ text: piece, spaceAfter });
+          rest = next.replace(/^\s+/, "");
         }
-        u.ids.push(it.id);
-      }
+        if (rest.length > 0) chunks.push({ text: rest, spaceAfter: false });
+        return chunks;
+      };
+      const joinLongText = (parts: string[], chunks: LongChunk[]): string => {
+        let out = "";
+        for (let i = 0; i < parts.length; i++) {
+          if (i > 0 && chunks[i - 1].spaceAfter) out += " ";
+          out += parts[i];
+        }
+        return out;
+      };
       let done = done0;
-      let failedItems = 0;
+      let stopRun = false;
+      let hardStopShown = false;
+      let lastRetryToastAt = 0;
       const translatedById = new Map<string, string>();
-      // Tanpa fetch: teks >500 karakter (apa adanya) + teks yang sudah
-      // ada di cache klien. Keduanya ikut apply pertama.
-      const preTranslated: Uniq[] = [];
-      const toFetch: Uniq[] = [];
-      for (const u of uniq) {
-        if (u.text.length > 500) {
-          for (const id of u.ids) translatedById.set(id, u.text);
-          preTranslated.push(u);
-          continue;
-        }
-        const cached = trCacheRef.current.get(u.text);
-        if (cached !== undefined) {
-          for (const id of u.ids) translatedById.set(id, cached);
-          preTranslated.push(u);
-        } else {
-          toFetch.push(u);
-        }
-      }
+      // FIX3 (item 2+3): pelacak teks gagal run ini (teks asli ->
+      // Uniq). noteFailed menghitung sekali per teks supaya retry
+      // tidak menggandakan angka; markSucceeded menghapus teks dari
+      // daftar gagal lintas ronde (trFailedTextsRef) begitu satu
+      // percobaan berhasil. cachedMap membangun peta teks->terjemahan
+      // untuk item cache — applyUniq mencari BERDASARKAN TEKS, jadi
+      // meneruskan translatedById (kunci id) akan menerapkan teks
+      // asli (bug laten di dua call site lama, diperbaiki di sini).
+      const failedMap = new Map<string, Uniq>();
+      const noteFailed = (u: Uniq) => {
+        if (!failedMap.has(u.text)) failedMap.set(u.text, u);
+      };
+      const markSucceeded = (text: string) => {
+        trFailedTextsRef.current.get(tabId)?.delete(text);
+      };
+      const cachedMap = (list: Uniq[]): Map<string, string> => {
+        const m = new Map<string, string>();
+        for (const u of list)
+          m.set(u.text, translatedById.get(u.ids[0] ?? "") ?? u.text);
+        return m;
+      };
+      const progressToast = () => {
+        // FIX2: ronde recollect/follow-up (quiet) tetap menampilkan
+        // progres bila showProgress — tidak ada jalur run yang diam
+        // >5 dtk. Toast akhir tetap ditekan untuk ronde quiet (di bawah).
+        if (total < 20 || (opts?.quiet && !opts?.showProgress)) return;
+        const pct = Math.min(100, Math.round((done / total) * 100));
+        showToast(`Menerjemahkan… ${pct}% (${done}/${total})`, {
+          sticky: true,
+        });
+      };
       const markKnown = (batch: Uniq[]) => {
         let known = trDoneTextsRef.current.get(tabId);
         if (!known) {
@@ -1961,91 +2303,527 @@ export default function Page() {
         markKnown(batch);
         done += applyItems.length;
         setTrPageEntry(tabId, { done, total });
-        if (total >= 20 && !opts?.quiet)
-          showToast(`Menerjemahkan… ${done}/${total}`);
+        progressToast();
       };
-      // Satu batch -> POST /api/translate (retry 1x, jeda 800 ms).
-      // null = gagal total (bukan stale — pemanggil cek isStale).
+      // Satu batch -> POST /api/translate lewat pacer (DESAIN §D4b).
+      // Map+failed = sukses (ok/partial, per-item gagal tetap di
+      // byText sebagai teks asli); {error} = gagal sesudah semua
+      // retry; null = stale (pemanggil cek isStale).
       const fetchBatch = async (
         batch: Uniq[],
-      ): Promise<Map<string, string> | null> => {
-        let json: TranslateBatchJson | null = null;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          if (attempt > 0) {
-            await new Promise((r) => window.setTimeout(r, 800));
-            if (isStale()) return null;
-          }
-          let attemptJson: TranslateBatchJson | null = null;
+        fOpts?: { freeToken?: boolean; fastFirst?: boolean },
+      ): Promise<FetchBatchResult> => {
+        if (!fOpts?.freeToken) {
+          const ok = await acquireTranslateToken(isStale);
+          if (!ok) return null;
+        }
+        let invalidRetries = 0;
+        let attempt429 = 0;
+        let attemptNet = 0;
+        for (;;) {
+          if (isStale()) return null;
+          const ctrl = new AbortController();
+          const timer = window.setTimeout(
+            () => ctrl.abort(),
+            FETCH_TIMEOUT_MS,
+          );
+          let res: Response | null = null;
+          let json: TranslateBatchJson | null = null;
+          let netErr = false;
           try {
-            const res = await fetch("/api/translate", {
+            res = await fetch("/api/translate", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 texts: batch.map((u) => u.text),
                 target: "id",
+                ...(fOpts?.fastFirst ? { fastFirst: true } : {}),
               }),
+              signal: ctrl.signal,
             });
-            attemptJson = (await res.json().catch(
+            json = (await res.json().catch(
               () => null,
             )) as TranslateBatchJson | null;
           } catch {
-            attemptJson = null;
+            netErr = true;
+          } finally {
+            window.clearTimeout(timer);
           }
           if (isStale()) return null;
+          const status = res?.status;
+          const is429 = status === 429 || json?.code === "rate_limited";
           const valid =
-            attemptJson &&
-            (attemptJson.status === "ok" ||
-              attemptJson.status === "partial") &&
-            Array.isArray(attemptJson.translations);
+            !netErr &&
+            json &&
+            (json.status === "ok" || json.status === "partial") &&
+            Array.isArray(json.translations);
           if (valid) {
-            json = attemptJson;
-            break;
+            const byText = new Map<string, string>();
+            const failed = new Set<string>();
+            for (const tr of json?.translations ?? []) {
+              if (
+                tr &&
+                typeof tr.original === "string" &&
+                typeof tr.translated === "string"
+              ) {
+                byText.set(tr.original, tr.translated);
+                if (tr.failed === true) failed.add(tr.original);
+                else trCacheRef.current.set(tr.original, tr.translated);
+              }
+            }
+            for (const u of batch)
+              if (!byText.has(u.text)) byText.set(u.text, u.text);
+            return { byText, failed };
           }
-          json = null;
-        }
-        if (isStale()) return null;
-        const translations =
-          json &&
-          (json.status === "ok" || json.status === "partial") &&
-          Array.isArray(json.translations)
-            ? json.translations
-            : null;
-        if (!translations) return null;
-        const byText = new Map<string, string>();
-        for (const tr of translations) {
-          if (
-            tr &&
-            typeof tr.original === "string" &&
-            typeof tr.translated === "string"
-          ) {
-            byText.set(tr.original, tr.translated);
-            if (tr.failed !== true)
-              trCacheRef.current.set(tr.original, tr.translated);
+          if (is429) {
+            if (attempt429 < RETRY_429_DELAYS_MS.length) {
+              let delay = RETRY_429_DELAYS_MS[attempt429];
+              attempt429++;
+              // Hormati Retry-After bila lebih besar — tapi dibatasi
+              // 10 dtk: Retry-After route (60 dtk) secara harfiah
+              // akan menabrak watchdog 90 dtk, sementara bucket
+              // route sendiri terisi 1 token per 2 dtk — 10 dtk
+              // sudah jauh melebihi kebutuhan satu retry.
+              const ra = res?.headers.get("Retry-After");
+              if (ra) {
+                const raMs = parseInt(ra, 10) * 1000;
+                if (Number.isFinite(raMs) && raMs > delay)
+                  delay = Math.min(raMs, 10000);
+              }
+              lastRetryToastAt = Date.now();
+              if (!opts?.quiet)
+                showToast("Server terjemahan sibuk — mencoba lagi…", {
+                  sticky: true,
+                });
+              await new Promise((r) => window.setTimeout(r, delay));
+              if (isStale()) return null;
+              const ok = await acquireTranslateToken(isStale);
+              if (!ok) return null;
+              continue;
+            }
+            return { error: "rate_limited" };
           }
+          if (netErr || (status !== undefined && status >= 500)) {
+            if (attemptNet < RETRY_NET_DELAYS_MS.length) {
+              const delay = RETRY_NET_DELAYS_MS[attemptNet];
+              attemptNet++;
+              await new Promise((r) => window.setTimeout(r, delay));
+              if (isStale()) return null;
+              const ok = await acquireTranslateToken(isStale);
+              if (!ok) return null;
+              continue;
+            }
+            return { error: "failed" };
+          }
+          // Respons invalid lain (bukan ok/partial, bukan 429/5xx):
+          // 1 retry sesudah 800 ms (perilaku lama).
+          if (invalidRetries < 1) {
+            invalidRetries++;
+            await new Promise((r) => window.setTimeout(r, 800));
+            if (isStale()) return null;
+            const ok = await acquireTranslateToken(isStale);
+            if (!ok) return null;
+            continue;
+          }
+          return { error: "failed" };
         }
-        for (const u of batch)
-          if (!byText.has(u.text)) byText.set(u.text, u.text);
-        return byText;
       };
-      // Daftarkan teks in-flight (anti-duplikasi collect-more).
-      const inflight = trInflightTextsRef.current;
-      for (const u of toFetch) inflight.add(u.text);
-      try {
-        // Semua sudah tanpa fetch (cache / >500 karakter): satu apply.
-        if (toFetch.length === 0) {
-          if (isStale()) return;
-          applyUniq(preTranslated, translatedById);
-          if (isStale()) return;
-          if (!opts?.quiet) showToast("Halaman diterjemahkan");
-          return;
+      // Batch-batch dari satu daftar, diambil malas (lazy) oleh
+      // CONCURRENCY worker — ukuran batch adaptif (DESAIN §D2):
+      // >15 dtk -> 40 item; 2x beruntun <8 dtk -> kembali 80.
+      const runBatches = async (
+        list: Uniq[],
+        onBatch: (batch: Uniq[], res: FetchBatchOk) => void,
+        bOpts?: {
+          onBatchFail?: (batch: Uniq[]) => void;
+          shouldStop?: () => boolean;
+        },
+      ): Promise<void> => {
+        let next = 0;
+        let bulkItems = BULK_BATCH_ITEMS;
+        let fastStreak = 0;
+        const takeBatch = (): Uniq[] | null => {
+          if (next >= list.length) return null;
+          const batch: Uniq[] = [];
+          let chars = 0;
+          while (next < list.length && batch.length < bulkItems) {
+            const len = list[next].text.length;
+            if (batch.length > 0 && chars + len > BULK_BATCH_CHARS) break;
+            batch.push(list[next]);
+            chars += len;
+            next++;
+          }
+          return batch.length > 0 ? batch : null;
+        };
+        const workers = Array.from(
+          { length: Math.min(CONCURRENCY, list.length) },
+          async () => {
+            for (;;) {
+              if (bOpts?.shouldStop?.()) return;
+              const batch = takeBatch();
+              if (!batch) return;
+              const tStart = Date.now();
+              const res = await fetchBatch(batch);
+              const dt = Date.now() - tStart;
+              if (dt > 15000) {
+                bulkItems = 40;
+                fastStreak = 0;
+              } else if (dt < 8000) {
+                fastStreak++;
+                if (fastStreak >= 2) {
+                  bulkItems = BULK_BATCH_ITEMS;
+                  fastStreak = 0;
+                }
+              } else {
+                fastStreak = 0;
+              }
+              if (bOpts?.shouldStop?.()) return;
+              if (!res) return; // stale
+              if ("error" in res) {
+                // FIX3 (item 2): batch gagal dihitung lewat
+                // onBatchFail lalu LANJUT ke batch berikutnya — tidak
+                // ada lagi opsi berhenti-yang-membuang-sisa-antrean.
+                bOpts?.onBatchFail?.(batch);
+                continue;
+              }
+              onBatch(batch, res);
+            }
+          },
+        );
+        await Promise.all(workers);
+      };
+      // Satu ronde: dedupe -> klasifikasi -> batch pertama -> teks
+      // panjang -> bulk. "failed-rate"/"failed" = batch pertama gagal
+      // sesudah semua retry (pemanggil putuskan restore atau diam).
+      const processRound = async (
+        roundItems: { id: string; text: string }[],
+        roundOpts: { followUp: boolean },
+      ): Promise<RoundResult> => {
+        const knownRound = trDoneTextsRef.current.get(tabId);
+        const uniq: Uniq[] = [];
+        const uniqByText = new Map<string, Uniq>();
+        for (const it of roundItems) {
+          if (knownRound?.has(it.text)) continue;
+          let u = uniqByText.get(it.text);
+          if (!u) {
+            u = { text: it.text, ids: [] };
+            uniqByText.set(it.text, u);
+            uniq.push(u);
+          }
+          u.ids.push(it.id);
         }
-        // 1. Batch pertama (kecil): gagal di sini = gagal total,
-        //    perilaku lama (restore + matikan mode), KECUALI followUp.
-        const first = toFetch.slice(0, FIRST_BATCH_ITEMS);
-        const rest = toFetch.slice(FIRST_BATCH_ITEMS);
-        const firstByText = await fetchBatch(first);
+        if (uniq.length === 0) return "ok";
+        const preTranslated: Uniq[] = [];
+        const toFetch: Uniq[] = [];
+        const longParents: { parent: Uniq; chunks: LongChunk[] }[] = [];
+        for (const u of uniq) {
+          if (u.text.length > 1500) {
+            longParents.push({ parent: u, chunks: splitLongText(u.text, 1500) });
+            continue;
+          }
+          const cached = trCacheRef.current.get(u.text);
+          if (cached !== undefined) {
+            for (const id of u.ids) translatedById.set(id, cached);
+            preTranslated.push(u);
+          } else {
+            toFetch.push(u);
+          }
+        }
+        // Potongan teks panjang: dedupe per potongan, cek cache klien.
+        const pieceByText = new Map<string, string>();
+        const pieceFailed = new Set<string>();
+        const pieceUniqs: Uniq[] = [];
+        const pieceSeen = new Set<string>();
+        for (const lp of longParents) {
+          for (const c of lp.chunks) {
+            if (pieceSeen.has(c.text)) continue;
+            pieceSeen.add(c.text);
+            const cached = trCacheRef.current.get(c.text);
+            if (cached !== undefined) pieceByText.set(c.text, cached);
+            else pieceUniqs.push({ text: c.text, ids: [] });
+          }
+        }
+        // Daftarkan teks in-flight (anti-duplikasi collect-more).
+        const inflight = trInflightTextsRef.current;
+        for (const u of toFetch) inflight.add(u.text);
+        for (const p of pieceUniqs) inflight.add(p.text);
+        try {
+          if (toFetch.length === 0 && pieceUniqs.length === 0) {
+            if (isStale()) return "ok";
+            applyUniq(preTranslated, cachedMap(preTranslated));
+            return "ok";
+          }
+          // 1. Gelombang pertama (viewport, kecil): EMPAT batch paralel
+          // 6+6+6+6 item — batch pertama bebas token pacer, sisanya
+          // lewat pacer biasa (bucket penuh saat run mulai, tanpa
+          // tunggu). FIX-FV (lihat FIRST-VISIBLE.md): 12 item pertama
+          // collect hampir semuanya chrome header (Search, Donate,
+          // Log in, …) dengan h1 di posisi ~7; sedikit saja urutan
+          // collect bergeser (item TOC/banner sebelum h1), h1 + kata
+          // pertama paragraf terlihat terdorong keluar dari batch
+          // pertama dan first-visible melompat 3 dtk -> 9-14 dtk
+          // (batch bulk ~8-10 dtk). Dua lapisan menutup dorongan itu:
+          // (1) CONTENT-FIRST di shim — h1 + paragraf artikel selalu
+          // di depan chrome di viewport yang sama; (2) gelombang 24
+          // item sebagai jaring pengaman bila halaman tanpa
+          // <main>/<article> (sort content-first tidak berlaku).
+          // Teori "batch 6 item = 1 gelombang upstream ~1x latensi"
+          // TIDAK TERBUKTI: fv-p1b-a mengukur batch 6 item 4,4-5,8
+          // dtk (latensi per item upstream ~1,1-5,8 dtk mendominasi
+          // atas jumlah gelombang saat gtx/MyMemory 429). Karena itu
+          // gelombang memakai fastFirst (dict-first) — satu-satunya
+          // yang terbukti memangkas latensi batch pertama saat
+          // upstream terdegradasi. Dan batch #1 ditembak SENDIRIAN
+          // (sekuensial, bukan Promise.all berempat): 1 request =
+          // 1,9 dtk vs 4 request bersamaan = 4,3-4,4 dtk per batch
+          // (kontensi egress, fv-final-a + curl langsung).
+          const WAVE_BATCH_ITEMS = 6;
+          const WAVE_BATCHES = 4;
+          const takeFirst = (
+            list: Uniq[],
+            start: number,
+            maxItems: number,
+          ): Uniq[] => {
+            const out: Uniq[] = [];
+            let chars = 0;
+            for (let i = start; i < list.length; i++) {
+              const u = list[i];
+              if (out.length >= maxItems) break;
+              if (out.length > 0 && chars + u.text.length > FIRST_BATCH_CHARS)
+                break;
+              out.push(u);
+              chars += u.text.length;
+            }
+            return out;
+          };
+          let first: Uniq[] = [];
+          let rest: Uniq[] = [];
+          const wave: Uniq[][] = [];
+          if (toFetch.length > 0) {
+            let taken = 0;
+            for (let w = 0; w < WAVE_BATCHES; w++) {
+              const b = takeFirst(toFetch, taken, WAVE_BATCH_ITEMS);
+              if (b.length === 0) break;
+              wave.push(b);
+              taken += b.length;
+            }
+            first = wave[0] ?? [];
+            rest = toFetch.slice(taken);
+          }
+          if (first.length > 0) {
+            // FIX-FV (SEKUENSIAL): batch #1 ditembak SENDIRIAN dulu
+            // dan diterapkan begitu kembali — batch 2-4 BARU ditembak
+            // sesudahnya. Alasan terukur (fv-final-a + curl langsung
+            // ke /api/translate): 1 request 6 item fastFirst = 1,9
+            // dtk, sementara 4 request bersamaan = 4,3-4,4 dtk per
+            // batch (kontensi egress: 24 koneksi upstream bersamaan
+            // lewat relay CONNECT; latensi naik dengan jumlah request
+            // bersamaan, bukan ukuran batch — 1 req 12 item 2,3 dtk,
+            // 2 req 4,1 dtk, 4 req 4,4 dtk). Promise.all lama membuat
+            // apply batch #1 menunggu batch paling lambat. Batch 2-4
+            // tidak memengaruhi first-visible (h1 sudah di batch #1
+            // berkat content-first), jadi keterlambatan mereka ~2 dtk
+            // tidak masalah; cakupan 24 item tetap dipertahankan.
+            const firstRes = await fetchBatch(first, {
+              freeToken: true,
+              fastFirst: true,
+            });
+            if (isStale() || stopRun) return "ok";
+            if (!firstRes) return "ok"; // stale
+            if ("error" in firstRes) {
+              if (!roundOpts.followUp)
+                return firstRes.error === "rate_limited"
+                  ? "failed-rate"
+                  : "failed";
+              // FIX3 (item 2): batch pertama ronde follow-up gagal
+              // TIDAK BOLEH membuang antrean (gate run 2: ~7.135 item
+              // hilang) — hitung batch pertama sebagai gagal, terapkan
+              // teks cache, lalu LANJUTKAN ke potongan + bulk di bawah
+              // (bukan return dini). Ronde utama mempertahankan
+              // perilaku lama (restore + matikan mode).
+              for (const u of first) noteFailed(u);
+              applyUniq(preTranslated, cachedMap(preTranslated));
+            } else {
+              for (const u of first) {
+                if (firstRes.failed.has(u.text)) noteFailed(u);
+                else markSucceeded(u.text);
+              }
+              const combined = new Map<string, string>(firstRes.byText);
+              for (const u of preTranslated)
+                combined.set(
+                  u.text,
+                  translatedById.get(u.ids[0] ?? "") ?? u.text,
+                );
+              applyUniq([...preTranslated, ...first], combined);
+            }
+            // Batch-batch berikutnya gelombang pertama: ditembak
+            // bersamaan SESUDAH batch pertama diterapkan. Gagal ->
+            // hitung gagal + lanjut (TIDAK PERNAH me-restore — batch
+            // pertama sudah diterapkan). null = stale.
+            if (wave.length > 1 && !isStale() && !stopRun) {
+              const restRes = await Promise.all(
+                wave.slice(1).map((b) => fetchBatch(b, { fastFirst: true })),
+              );
+              for (let w = 1; w < wave.length; w++) {
+                const res = restRes[w - 1];
+                const batch = wave[w];
+                if (!res || isStale() || stopRun) break;
+                if ("error" in res) {
+                  for (const u of batch) noteFailed(u);
+                } else {
+                  for (const u of batch) {
+                    if (res.failed.has(u.text)) noteFailed(u);
+                    else markSucceeded(u.text);
+                  }
+                  applyUniq(batch, res.byText);
+                }
+              }
+            }
+          } else {
+            applyUniq(preTranslated, cachedMap(preTranslated));
+          }
+          if (isStale() || stopRun) return "ok";
+          // 2. Teks panjang: terjemahkan potongannya (bulk), gabung
+          // kembali per kalimat — potongan gagal = potongan asli.
+          if (pieceUniqs.length > 0) {
+            await runBatches(
+              pieceUniqs,
+              (batch, res) => {
+                for (const u of batch) {
+                  const tr = res.byText.get(u.text);
+                  if (tr !== undefined) pieceByText.set(u.text, tr);
+                  if (res.failed.has(u.text)) pieceFailed.add(u.text);
+                }
+              },
+              {
+                // FIX3 (item 2): potongan yang batch-nya gagal ikut
+                // dihitung gagal (sebelumnya diam-diam kembali ke
+                // teks asli tanpa jejak) supaya retry akhir run
+                // bisa mencoba induk teks panjangnya lagi.
+                onBatchFail: (batch) => {
+                  for (const u of batch) pieceFailed.add(u.text);
+                },
+              },
+            );
+            if (isStale() || stopRun) return "ok";
+            const joinedMap = new Map<string, string>();
+            const longUniqs: Uniq[] = [];
+            for (const lp of longParents) {
+              const parts = lp.chunks.map(
+                (c) => pieceByText.get(c.text) ?? c.text,
+              );
+              joinedMap.set(lp.parent.text, joinLongText(parts, lp.chunks));
+              longUniqs.push(lp.parent);
+              if (lp.chunks.some((c) => pieceFailed.has(c.text)))
+                noteFailed(lp.parent);
+              else markSucceeded(lp.parent.text);
+            }
+            applyUniq(longUniqs, joinedMap);
+            if (isStale() || stopRun) return "ok";
+          }
+          // 3. Sisa: batch bulk adaptif, 4 fetch bersamaan, apply
+          // progresif. Per-item gagal (failed:true) ikut dihitung.
+          // FIX3 (item 2): batch bulk yang gagal TIDAK menghentikan
+          // ronde (dulu stopOnFail di ronde follow-up membuang sisa
+          // antrean tanpa dihitung) — hitung batch-nya sebagai gagal
+          // lalu LANJUTKAN ke batch berikutnya; penghentian hanya
+          // bila stale / hard stop.
+          if (rest.length > 0) {
+            await runBatches(
+              rest,
+              (batch, res) => {
+                for (const u of batch) {
+                  if (res.failed.has(u.text)) noteFailed(u);
+                  else markSucceeded(u.text);
+                }
+                applyUniq(batch, res.byText);
+              },
+              {
+                onBatchFail: (batch) => {
+                  for (const u of batch) noteFailed(u);
+                },
+                shouldStop: () => isStale() || stopRun,
+              },
+            );
+          }
+          return "ok";
+        } finally {
+          for (const u of toFetch) inflight.delete(u.text);
+          for (const p of pieceUniqs) inflight.delete(p.text);
+        }
+      };
+      trRunnerActiveRef.current.add(tabId);
+      // Heartbeat progres 5 dtk (DESAIN §D6.2): menutup celah antar
+      // apply yang lama; tidak menimpa toast retry 429 yang baru.
+      // FIX2: heartbeat jalan juga sesudah laporan watchdog 90 dtk
+      // (watchdog kini report-only, run lanjut) dan di ronde
+      // recollect/follow-up (showProgress); berhenti hanya bila stale,
+      // hard stop, atau ronde quiet tanpa showProgress.
+      const heartbeatTimer = window.setInterval(() => {
+        if (isStale() || stopRun || (opts?.quiet && !opts?.showProgress)) return;
+        if (Date.now() - lastRetryToastAt < 3000) return;
+        progressToast();
+      }, HEARTBEAT_MS);
+      // Watchdog 90 dtk — FIX2 (3 Des 2026): REPORT-ONLY, bukan
+      // penghenti (dulu set stopRun = true sehingga run besar berhenti
+      // di ~21-25% dan sisanya hanya lanjut diam-diam via recollect).
+      // Saat menyala: toast jujur dengan angka nyata (sticky — heartbeat
+      // menggantikannya dengan progres ≤5 dtk kemudian), TAPI run
+      // LANJUTKAN sampai antrean habis dan toast sukses/sebagian tampil.
+      // Mode TETAP ON (teks yang sudah diterjemahkan dipertahankan).
+      const watchdogTimer = window.setTimeout(() => {
         if (isStale()) return;
-        if (!firstByText) {
+        showToast(
+          `Terjemahan belum selesai — ${done} dari ${total} teks sudah diterjemahkan`,
+          { sticky: true },
+        );
+        setTrPageEntry(tabId, { done, total });
+      }, WATCHDOG_MS);
+      // Hard stop absolut 15 menit sejak run dimulai (FIX2: 10 menit;
+      // FIX3: 15 menit — run dingin butuh ~500-700 dtk pada upstream
+      // terdegradasi, gate run 1 terpotong di 88% oleh batas 10 menit).
+      // Pengaman terakhir bila run tak kunjung habis. Alasan 15 menit:
+      // run besar nyata (4.099 teks unik, ~52 batch) butuh ~115 dtk
+      // pacing saja dan ~6,5 menit pada upstream terdegradasi (batch
+      // ~25-30 dtk, 4 worker); 15 menit memberi ruang untuk itu +
+      // backoff 429 + satu retry teks gagal, sambil tetap menjadi
+      // batas nyata. Tiap batch sudah dibatasi fetch timeout 60 dtk +
+      // budget server 25 dtk, jadi tidak ada satu batch pun yang bisa
+      // menggantung run selamanya; recollect berhenti sesudah 2x
+      // zero-streak; antrean kosong = run selesai. Saat tercapai:
+      // hentikan penjadwalan, toast jujur, mode TETAP ON (teks yang
+      // sudah diterjemahkan dipertahankan, tanpa restore). Catatan:
+      // hard stop ini per-run; ronde recollect berikutnya (bila masih
+      // ada teks baru) mendapat budget 15 menit sendiri — total kerja
+      // tetap terbatas karena tiap teks hanya di-fetch sekali (dedupe
+      // trDoneTextsRef) dan recollect berhenti sesudah 2x zero-streak.
+      const hardStopTimer = window.setTimeout(() => {
+        if (isStale()) return;
+        stopRun = true;
+        hardStopShown = true;
+        // FIX3 (item 4): toast PENGHUBUNG sticky — gate run 1 diam
+        // 34,4 dtk tanpa toast sesudah toast hard stop (1,8 dtk)
+        // habis, sampai recollect menampilkan progres. Toast ini
+        // TETAP tampil sampai toast progres recollect (sticky juga)
+        // menggantikannya; heartbeat run ini sudah berhenti (stopRun)
+        // jadi tidak ada yang menimpanya lebih dulu.
+        showToast(
+          `Terjemahan belum selesai — ${done} dari ${total} teks sudah diterjemahkan. Melanjutkan sisa terjemahan…`,
+          { sticky: true },
+        );
+        setTrPageEntry(tabId, { done, total });
+      }, HARD_STOP_MS);
+      try {
+        // FIX3 (item 2): ronde LANJUTAN — follow-up observer maupun
+        // recollect quiet — TIDAK BOLEH membuang antrean (apalagi
+        // me-restore halaman) bila batch pertamanya gagal: lanjutkan
+        // seperti ronde follow-up. Hanya ronde UTAMA yang
+        // mempertahankan restore saat batch pertama gagal.
+        const first = await processRound(items, {
+          followUp: opts?.followUp === true || opts?.quiet === true,
+        });
+        if (isStale()) return;
+        if (first !== "ok") {
           if (opts?.followUp) return;
           sendTranslateCommand(frame, {
             type: "pijar-translate",
@@ -2054,74 +2832,139 @@ export default function Page() {
           });
           setTrPageEntry(tabId, { enabled: false, done: 0, total: 0 });
           trDoneTextsRef.current.delete(tabId);
-          showToast("Terjemahan gagal — halaman tidak diubah");
+          trFailedTextsRef.current.delete(tabId);
+          showToast(
+            first === "failed-rate"
+              ? "Server terjemahan sibuk — coba lagi sebentar lagi"
+              : "Terjemahan gagal — halaman tidak diubah",
+          );
           return;
         }
-        // Gabungkan hasil batch pertama + yang tanpa fetch ke satu
-        // peta teks -> terjemahan, lalu apply sekali.
-        const combined = new Map<string, string>(firstByText);
-        for (const u of preTranslated)
-          combined.set(
-            u.text,
-            translatedById.get(u.ids[0] ?? "") ?? u.text,
-          );
-        applyUniq([...preTranslated, ...first], combined);
-        if (isStale()) return;
-        // 2. Sisa: batch plafon API, 4 fetch bersamaan, apply progresif.
-        const batches: Uniq[][] = [];
-        let start = 0;
-        while (start < rest.length) {
-          const batch: Uniq[] = [];
-          let chars = 0;
-          while (start < rest.length && batch.length < BULK_BATCH_ITEMS) {
-            const len = rest[start].text.length;
-            if (batch.length > 0 && chars + len > BULK_BATCH_CHARS) break;
-            batch.push(rest[start]);
-            chars += len;
-            start++;
-          }
-          batches.push(batch);
-        }
-        let next = 0;
-        let stopScheduling = false;
-        const workers = Array.from(
-          { length: Math.min(CONCURRENCY, batches.length) },
-          async () => {
-            while (true) {
-              if (isStale() || stopScheduling) return;
-              const idx = next++;
-              if (idx >= batches.length) return;
-              const batch = batches[idx];
-              const byText = await fetchBatch(batch);
-              if (isStale()) return;
-              if (!byText) {
-                failedItems += batch.reduce(
-                  (n, u) => n + u.ids.length,
-                  0,
-                );
-                // followUp gagal -> setop penjadwalan (perilaku lama:
-                // runner susulan berhenti di batch gagal pertama).
-                if (opts?.followUp) stopScheduling = true;
-                continue;
-              }
-              applyUniq(batch, byText);
+        // Kuras antrean tunggal per tab (DESAIN §D7/§13): chunk
+        // collect susulan + follow-up observer yang tiba selama run.
+        // Bila antrean kosong tapi stream collect masih terbuka, tunggu
+        // sebentar (maks 5 dtk) — chunk susulan yang terlambat tetap
+        // ditangkap recollect berikutnya bila terlewat.
+        let waitedMs = 0;
+        for (;;) {
+          if (isStale() || stopRun) break;
+          const q = trQueueRef.current.get(tabId);
+          if (q && q.length > 0) {
+            trQueueRef.current.set(tabId, []);
+            waitedMs = 0;
+            const known = trDoneTextsRef.current.get(tabId);
+            const fresh = q.filter(
+              (it) =>
+                !known?.has(it.text) &&
+                !trInflightTextsRef.current.has(it.text),
+            );
+            if (fresh.length > 0) {
+              await processRound(fresh, { followUp: true });
+              continue;
             }
-          },
-        );
-        await Promise.all(workers);
+            continue;
+          }
+          const stream = trStreamRef.current.get(tabId);
+          if (stream && stream.open && stream.requestId === requestId) {
+            if (waitedMs >= STREAM_WAIT_MAX_MS) break;
+            await new Promise((r) => window.setTimeout(r, 120));
+            waitedMs += 120;
+            continue;
+          }
+          break;
+        }
         if (isStale()) return;
-        if (!opts?.quiet) {
-          if (failedItems > 0 && !opts?.followUp)
+        // FIX3 (item 3): RETRY SEKALI item-item yang gagal di run ini
+        // (failed:true dari partial budget-cut maupun gagal batch)
+        // sebelum menyatakan selesai. Item gagal dihapus dari
+        // trDoneTextsRef supaya processRound tidak melewatinya
+        // (applyUniq sudah menandainya dikenal), lalu di-fetch ulang
+        // sebagai ronde follow-up — ronde ini tidak pernah membuang
+        // antrean (item 2). Item yang berhasil di retry keluar dari
+        // failedMap (dan dari trFailedTextsRef lewat markSucceeded);
+        // yang masih gagal tetap dihitung di bawah. Retry dilewati
+        // bila hard stop menyala — run sudah kehabisan budget, sisa
+        // gagal diserahkan ke recollect (sinkronisasi di bawah).
+        if (!stopRun && !hardStopShown && failedMap.size > 0) {
+          const retryUniqs = [...failedMap.values()];
+          const knownRetry = trDoneTextsRef.current.get(tabId);
+          for (const u of retryUniqs) knownRetry?.delete(u.text);
+          failedMap.clear();
+          const retryItems = retryUniqs.flatMap((u) =>
+            u.ids.map((id) => ({ id, text: u.text })),
+          );
+          showToast("Mencoba lagi teks yang gagal diterjemahkan…", {
+            sticky: true,
+          });
+          await processRound(retryItems, { followUp: true });
+          if (isStale()) return;
+        }
+        // FIX3 (item 3): sinkronisasi sisa gagal lintas ronde. Teks
+        // yang masih gagal sesudah retry dicatat di trFailedTextsRef
+        // (toast akhir di bawah memakai total ini — bukan hanya gagal
+        // run ini — supaya recollect tidak mengklaim sukses sementara
+        // teks gagal run utama masih Inggris) dan dihapus dari
+        // trDoneTextsRef supaya recollect berikutnya mengumpulkannya
+        // sebagai fresh dan mencoba lagi. Teks yang berhasil di retry
+        // sudah keluar dari failedMap dan sudah dihapus dari store
+        // oleh markSucceeded selama ronde retry.
+        if (!isStale()) {
+          let store = trFailedTextsRef.current.get(tabId);
+          if (!store) {
+            store = new Map<string, number>();
+            trFailedTextsRef.current.set(tabId, store);
+          }
+          for (const [text, u] of failedMap)
+            store.set(text, u.ids.length);
+          const knownLeft = trDoneTextsRef.current.get(tabId);
+          for (const text of failedMap.keys()) knownLeft?.delete(text);
+        }
+        // Total teks gagal yang tersisa (run ini + ronde sebelumnya
+        // yang belum berhasil) — penentu kejujuran toast akhir.
+        const failedTotal = [
+          ...(trFailedTextsRef.current.get(tabId)?.values() ?? []),
+        ].reduce((n, c) => n + c, 0);
+        if (isStale()) return;
+        // FIX2: toast akhir tampil bila run selesai normal — TERMASUK
+        // sesudah laporan watchdog 90 dtk (watchdog tidak lagi menekan
+        // toast akhir). Ditekan hanya bila hard stop yang mengakhiri
+        // run (toast jujurnya sudah tampil di sana). Ronde quiet
+        // (recollect/follow-up) menutup dengan toast sukses/sebagian
+        // sendiri bila ia berdiri sendiri — follow-up selalu (ia tidak
+        // merangkai recollect), recollect bila ronde ini tidak
+        // menerapkan apa pun (done === done0: halaman sudah lengkap
+        // pada titik ini) — supaya toast progres sticky tidak
+        // tertinggal selamanya di layar dan tidak ada toast sukses
+        // berulang tiap ronde recollect yang menerapkan teks baru.
+        // FIX3 (item 3): "Halaman diterjemahkan" HANYA bila
+        // failedTotal === 0 — selama masih ada teks gagal (run ini
+        // atau ronde sebelumnya), toastnya sebagian, bukan sukses.
+        if (!hardStopShown && !opts?.quiet) {
+          if (failedTotal > 0 && !opts?.followUp)
             showToast(
-              `Sebagian teks gagal diterjemahkan — ${failedItems} teks dibiarkan aslinya`,
+              `Sebagian teks gagal diterjemahkan — ${failedTotal} teks dibiarkan aslinya`,
             );
           else if (!opts?.followUp) showToast("Halaman diterjemahkan");
+        } else if (
+          !hardStopShown &&
+          opts?.quiet &&
+          opts?.showProgress &&
+          (opts?.followUp === true || done === done0)
+        ) {
+          if (failedTotal > 0)
+            showToast(
+              `Sebagian teks gagal diterjemahkan — ${failedTotal} teks dibiarkan aslinya`,
+            );
+          else showToast("Halaman diterjemahkan");
         }
       } finally {
-        for (const u of toFetch) inflight.delete(u.text);
+        window.clearInterval(heartbeatTimer);
+        window.clearTimeout(watchdogTimer);
+        window.clearTimeout(hardStopTimer);
+        trRunnerActiveRef.current.delete(tabId);
       }
     },
-    [sendTranslateCommand, setTrPageEntry, showToast],
+    [sendTranslateCommand, setTrPageEntry, showToast, acquireTranslateToken],
   );
   // TERJEMAH OCR (§12b): shim mengirim hasil OCR per gambar (satu
   // pesan per gambar, lines = baris OCR + bbox dalam koordinat piksel
@@ -2159,6 +3002,19 @@ export default function Page() {
         trOcrRef.current[tabId]?.suppressed !== true;
       if (!manualPending && !manualOn && !pageOk) return;
       if (trOcrDoneRef.current.get(tabId)?.has(imageId)) return;
+      // DESAIN §D5: antre di belakang teks — hasil OCR yang datang
+      // saat run teks aktif DITAHAN (bukan dibuang, bukan di-fetch
+      // langsung): request-nya ikut makan budget limiter yang sama dan
+      // dulu ikut memicu 429 yang membunuh run teks. Dikuras sesudah
+      // teks selesai (drainTrOcrQueue, maks 10 gambar pertama).
+      if (trRunnerActiveRef.current.has(tabId)) {
+        const q = trOcrQueueRef.current.get(tabId) ?? [];
+        if (!q.some((e) => e.imageId === imageId)) {
+          q.push({ tabId, frame, requestId, imageId, lines });
+          trOcrQueueRef.current.set(tabId, q);
+        }
+        return;
+      }
       const texts = lines
         .map((l) => l.text)
         .filter((t) => t && t.trim().length > 0 && t.length <= 500);
@@ -2171,39 +3027,85 @@ export default function Page() {
         else if (!toFetch.includes(t)) toFetch.push(t);
       }
       if (toFetch.length > 0) {
-        try {
-          const res = await fetch("/api/translate", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ texts: toFetch, target: "id" }),
-          });
-          const json = (await res.json().catch(() => null)) as {
-            status?: string;
-            translations?: {
-              original?: unknown;
-              translated?: unknown;
-              failed?: unknown;
-            }[];
-          } | null;
-          if (
-            json &&
-            (json.status === "ok" || json.status === "partial") &&
-            Array.isArray(json.translations)
-          ) {
-            for (const tr of json.translations) {
-              if (
-                tr &&
-                typeof tr.original === "string" &&
-                typeof tr.translated === "string" &&
-                tr.failed !== true
-              ) {
-                translatedByText.set(tr.original, tr.translated);
-                trCacheRef.current.set(tr.original, tr.translated);
-              }
+        // DESAIN §D5: OCR lewat pacer yang sama + timeout 30 dtk +
+        // 1 retry khusus 429 (jeda 5 dtk). OCR pelengkap: gagal =
+        // gambar dilewati diam-diam (di bawah), tanpa retry berlebih.
+        const ocrStale = () =>
+          trPageRef.current[tabId]?.enabled !== true &&
+          trOcrRef.current[tabId]?.enabled !== true;
+        const gotToken = await acquireTranslateToken(ocrStale);
+        if (!gotToken) return;
+        let json: {
+          status?: string;
+          code?: string;
+          translations?: {
+            original?: unknown;
+            translated?: unknown;
+            failed?: unknown;
+          }[];
+        } | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) {
+            await new Promise((r) => window.setTimeout(r, 5000));
+            if (ocrStale()) return;
+            const ok = await acquireTranslateToken(ocrStale);
+            if (!ok) return;
+          }
+          const ctrl = new AbortController();
+          const timer = window.setTimeout(() => ctrl.abort(), 30000);
+          try {
+            const res = await fetch("/api/translate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ texts: toFetch, target: "id" }),
+              signal: ctrl.signal,
+            });
+            const attemptJson = (await res.json().catch(() => null)) as
+              | {
+                  status?: string;
+                  code?: string;
+                  translations?: {
+                    original?: unknown;
+                    translated?: unknown;
+                    failed?: unknown;
+                  }[];
+                }
+              | null;
+            if (
+              res.status === 429 ||
+              attemptJson?.code === "rate_limited"
+            ) {
+              // 429: retry sekali (loop), bila ini percobaan terakhir
+              // json tetap null -> gambar dilewati diam-diam.
+              json = null;
+              continue;
+            }
+            json = attemptJson;
+            break;
+          } catch {
+            // Network/abort: tanpa retry (OCR pelengkap).
+            json = null;
+            break;
+          } finally {
+            window.clearTimeout(timer);
+          }
+        }
+        if (
+          json &&
+          (json.status === "ok" || json.status === "partial") &&
+          Array.isArray(json.translations)
+        ) {
+          for (const tr of json.translations) {
+            if (
+              tr &&
+              typeof tr.original === "string" &&
+              typeof tr.translated === "string" &&
+              tr.failed !== true
+            ) {
+              translatedByText.set(tr.original, tr.translated);
+              trCacheRef.current.set(tr.original, tr.translated);
             }
           }
-        } catch {
-          // Gagal total -> gambar dilewati diam-diam (di bawah).
         }
       }
       // Re-validasi sesudah fetch (mode bisa dimatikan saat fetch jalan):
@@ -2242,8 +3144,43 @@ export default function Page() {
       });
       showToast("Teks pada gambar diterjemahkan");
     },
-    [sendTranslateCommand, showToast],
+    [sendTranslateCommand, showToast, acquireTranslateToken],
   );
+  // Kuras antrean OCR sesudah run teks selesai (DESAIN §D5): maks 10
+  // gambar pertama; sisanya dilewati diam-diam seperti kegagalan OCR
+  // sekarang. Dipanggil dari .then() runner di handler collect.
+  const drainTrOcrQueue = useCallback(
+    (tabId: string) => {
+      const q = trOcrQueueRef.current.get(tabId);
+      if (!q || q.length === 0) return;
+      trOcrQueueRef.current.delete(tabId);
+      for (const it of q.slice(0, 10)) {
+        void runOcrTranslate(
+          it.tabId,
+          it.frame,
+          it.requestId,
+          it.imageId,
+          it.lines,
+        );
+      }
+    },
+    [runOcrTranslate],
+  );
+  // Jalankan callback "sesudah runner" tab itu (mis. keputusan
+  // recollect untuk stream yang itemnya dikonsumsi runner lain yang
+  // sedang jalan). Dipanggil dari .then() runner di handler collect.
+  const runTrAfterRun = useCallback((tabId: string) => {
+    const cbs = trAfterRunRef.current.get(tabId);
+    if (!cbs || cbs.length === 0) return;
+    trAfterRunRef.current.delete(tabId);
+    for (const cb of cbs) {
+      try {
+        cb();
+      } catch {
+        // Callback pasca-run tidak boleh menggagalkan .then runner.
+      }
+    }
+  }, []);
   // Toggle menu "Terjemah halaman" (per tab aktif). Aktif = collect;
   // nonaktif = restore (teks asli dikembalikan shim dari simpanannya).
   const togglePageTranslate = useCallback(() => {
@@ -2254,8 +3191,13 @@ export default function Page() {
     if (cur?.enabled) {
       trGenRef.current += 1; // batalkan runner batch yang sedang jalan
       trPendingRef.current = null;
-      trAccumRef.current = null;
+      trStreamRef.current.delete(tabId);
+      trQueueRef.current.delete(tabId);
+      trOcrQueueRef.current.delete(tabId);
+      trAfterRunRef.current.delete(tabId);
+      trCollectDocRef.current.delete(tabId);
       trDoneTextsRef.current.delete(tabId);
+      trFailedTextsRef.current.delete(tabId);
       trOcrDoneRef.current.delete(tabId);
       if (trRecollectTimerRef.current !== undefined) {
         window.clearTimeout(trRecollectTimerRef.current);
@@ -2281,7 +3223,11 @@ export default function Page() {
     }
     setTrOcrEntry(tabId, { suppressed: false });
     setTrPageEntry(tabId, { enabled: true, done: 0, total: 0 });
-    showToast("Menerjemahkan halaman…");
+    // FIX2: sticky selama menunggu collect — toast 1,8 dtk lama bisa
+    // habis sebelum walk collect halaman besar kembali, menyisakan
+    // layar diam; toast progres (sticky juga) menggantikannya begitu
+    // apply pertama tiba, atau toast gagal bila collect timeout.
+    showToast("Menerjemahkan halaman…", { sticky: true });
     requestPageTranslateCollect(tabId, frame);
   }, [
     hideSelBubble,
@@ -2385,6 +3331,38 @@ export default function Page() {
     }, 300);
     return () => window.clearInterval(t);
   }, [placeSelBubble]);
+  // Koreksi posisi gelembung TERUKUR (item 1, Des 2026): setelah
+  // gelembung ter-render, ukur lebar sebenarnya dan simpan setengahnya
+  // (dipakai placeSelBubble untuk penempatan berikutnya — tanpa ini,
+  // poll 300 ms menempatkan ulang dengan HALF_W perkiraan lalu effect
+  // ini mengoreksi lagi tiap tick = churn render). Bila kotak keluar
+  // viewport (kiri < 8 atau kanan > vw-8), geser x secukupnya, sekali
+  // saja: setelah koreksi, pengukuran berikutnya sudah pas sehingga
+  // tidak ada loop render. PENTING: guard HARUS membandingkan nilai
+  // x yang SUDAH dibulatkan (yang benar-benar disimpan) — membandingkan
+  // nx mentah (pecahan) vs x bulat membuat setState jalan terus dengan
+  // nilai yang sama (objek baru tiap kali) = loop tak berujung ->
+  // React error #185. Terbukti di mobile 360 px (Des 2026): rect kanan
+  // meluber 0,2 px -> nx=198,79 != 199 -> setSelBubble({x:199}) berulang
+  // sampai root unmount. Jangan kembalikan guard ke nx mentah.
+  useLayoutEffect(() => {
+    if (!selBubble) return;
+    const el = bubbleElRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const w = el.offsetWidth;
+    if (w > 0) bubbleHalfWRef.current = Math.round(w / 2);
+    const vw = window.innerWidth;
+    let nx = selBubble.x;
+    if (r.left < 8) nx = selBubble.x + (8 - r.left);
+    else if (r.right > vw - 8) nx = selBubble.x - (r.right - (vw - 8));
+    const roundedNx = Math.round(nx);
+    if (roundedNx !== selBubble.x) {
+      const next = { ...selBubble, x: roundedNx };
+      selBubbleRef.current = next;
+      setSelBubble(next);
+    }
+  }, [selBubble]);
   // Sheet hasil: ambil daftar dari /api/gsearch saat sheet terbuka
   // (state "open"). Peek -> open lagi tidak mem-fetch ulang (cap
   // gsearchFetchedRef); "Coba lagi" menaikkan gsheetKey -> fetch ulang.
@@ -2459,13 +3437,19 @@ export default function Page() {
       translated: "",
       source: "",
     });
-    fetch("/api/translate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ texts: [gsheet.query], target: "id" }),
-      signal: ctrl.signal,
-    })
-      .then(async (res) => {
+    // DESAIN §D4a (#16): seleksi ikut antre di pacer terjemah yang
+    // sama — tanpa ini seleksi + OCR bisa menghabiskan bucket bersama
+    // dan memicu 429 yang sama dari arah lain.
+    void (async () => {
+      await acquireTranslateToken();
+      if (tselLatestRef.current !== stamp || ctrl.signal.aborted) return;
+      try {
+        const res = await fetch("/api/translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ texts: [gsheet.query], target: "id" }),
+          signal: ctrl.signal,
+        });
         if (tselLatestRef.current !== stamp) return;
         const json = (await res.json().catch(() => null)) as {
           status?: string;
@@ -2500,8 +3484,7 @@ export default function Page() {
             typeof json.message === "string" ? json.message : undefined,
           skipped: first ? first.skipped === true : false,
         });
-      })
-      .catch(() => {
+      } catch {
         if (tselLatestRef.current !== stamp) return;
         if (ctrl.signal.aborted) return;
         setTsel({
@@ -2511,8 +3494,9 @@ export default function Page() {
           source: "",
           message: "Terjemahan gagal dimuat. Coba lagi.",
         });
-      });
-  }, [gsheet, gsheetKey]);
+      }
+    })();
+  }, [gsheet, gsheetKey, acquireTranslateToken]);
 
   // Model scale mode desktop — sama seperti "Situs desktop" Chrome di HP:
   // iframe di-layout selebar 1280px dan setinggi AREA TERLIHAT / scale, lalu
@@ -2751,89 +3735,165 @@ export default function Page() {
           );
           if (freshMore.length === 0) return;
           setTrPageEntry(senderId, { total });
+          // DESAIN §D7/§13: follow-up MELOMPAT antrean — bila runner
+          // aktif, masuk ke DEPAN antrean yang sama (di belakang batch
+          // yang sedang berjalan); bila tidak ada runner, jalan sebagai
+          // runner followUp sendiri (diam, tanpa restore).
+          if (trRunnerActiveRef.current.has(senderId)) {
+            const q = trQueueRef.current.get(senderId) ?? [];
+            trQueueRef.current.set(senderId, [...freshMore, ...q]);
+            return;
+          }
+          const done0 = trPageRef.current[senderId]?.done ?? 0;
           void runPageTranslate(
             senderId,
             typeof d.requestId === "number" ? d.requestId : 0,
             freshMore,
             total,
-            done,
-            { quiet: true, followUp: true },
-          );
+            done0,
+            { quiet: true, followUp: true, showProgress: true },
+          ).then(() => {
+            drainTrOcrQueue(senderId);
+            runTrAfterRun(senderId);
+          });
           return;
         }
-        // Balasan collect biasa: hanya bila cocok dengan collect yang
-        // sedang ditunggu (requestId) — balasan basi / dari dokumen
-        // lama dibuang.
-        const pending = trPendingRef.current;
-        if (
-          !pending ||
-          pending.tabId !== senderId ||
-          pending.requestId !== d.requestId
-        )
-          return;
-        // P0 — akumulasi chunk: shim mengirim per 200 item; kumpulkan
-        // semua chunk sampai done >= total, baru runner jalan sekali.
-        // (Sebelumnya chunk pertama langsung men-set pending null dan
-        // chunk sisanya dibuang — halaman >100 node hanya menerjemahkan
-        // 100 node pertama padahal toast bilang sukses.)
-        let accum = trAccumRef.current;
-        if (!accum || accum.requestId !== d.requestId) {
-          accum = {
-            tabId: senderId,
+        // Balasan collect biasa — STREAMING (DESAIN §D7/§13): jangan
+        // tunggu done >= total. Chunk pertama langsung menjalankan
+        // runner (batch viewport); chunk berikut masuk antrean yang
+        // sama; penanda stream (trStreamRef) menggantikan akumulasi
+        // trAccumRef yang lama.
+        let stream = trStreamRef.current.get(senderId);
+        if (!stream) {
+          // Chunk pertama: hanya bila cocok dengan collect yang sedang
+          // ditunggu (requestId) — balasan basi / dokumen lama dibuang.
+          const pending = trPendingRef.current;
+          if (
+            !pending ||
+            pending.tabId !== senderId ||
+            pending.requestId !== d.requestId
+          )
+            return;
+          // Disarm timeout 4 dtk: shim SUDAH menjawab.
+          trPendingRef.current = null;
+          stream = {
             requestId: d.requestId as number,
-            items: [],
             total,
+            received: done,
+            open: done < total,
+            recollect: pending.recollect,
+            zeroStreak: pending.zeroStreak,
+            retriedEmpty: pending.retriedEmpty,
+            freshSeen: 0,
           };
-          trAccumRef.current = accum;
-        }
-        accum.items.push(...items);
-        accum.total = total;
-        if (done < total) return;
-        trPendingRef.current = null;
-        trAccumRef.current = null;
-        const allItems = accum.items;
-        if (allItems.length === 0) {
-          if (total > 0) {
-            setTrPageEntry(senderId, { enabled: true, done, total });
-            showToast("Halaman diterjemahkan");
-          } else if (!pending.retriedEmpty) {
-            // P2 — jangan langsung mati saat 0 teks: SPA sering
-            // render belakangan; re-scan sekali setelah 1,5 dtk baru
-            // toast bila tetap 0 teks.
-            window.setTimeout(() => {
-              if (!trPageRef.current[senderId]?.enabled) return;
-              if (trPendingRef.current?.tabId === senderId) return;
-              requestPageTranslateCollect(senderId, senderFrame, {
-                retriedEmpty: true,
-              });
-            }, 1500);
-          } else {
-            setTrPageEntry(senderId, { enabled: false, done: 0, total: 0 });
-            showToast("Tidak ada teks yang terdeteksi di halaman ini");
-          }
-          return;
-        }
-        // Collect ulang terjadwal: hanya teks BARU yang diterjemahkan;
-        // berhenti sesudah 2 collect berturut-turut tanpa teks baru.
-        if (pending.recollect) {
-          const known = trDoneTextsRef.current.get(senderId);
-          const fresh = allItems.filter((it) => !known?.has(it.text));
-          if (fresh.length === 0) {
-            const streak = (pending.zeroStreak ?? 0) + 1;
-            setTrPageEntry(senderId, { done: total, total });
-            if (streak < 2) scheduleTrRecollect(senderId, streak);
+          trStreamRef.current.set(senderId, stream);
+          if (items.length === 0) {
+            // Collect kosong — logika lama dipertahankan: total > 0
+            // tapi 0 item = aneh, anggap selesai; total 0 = re-scan
+            // sekali sesudah 1,5 dtk baru toast bila tetap 0 teks.
+            trStreamRef.current.delete(senderId);
+            if (total > 0) {
+              setTrPageEntry(senderId, { enabled: true, done, total });
+              // FIX3 (item 3): collect kosong bukan bukti halaman
+              // selesai bila masih ada teks gagal dari ronde
+              // sebelumnya — toastnya sebagian, bukan sukses.
+              const failedLeft = [
+                ...(trFailedTextsRef.current.get(senderId)?.values() ?? []),
+              ].reduce((n, c) => n + c, 0);
+              if (failedLeft > 0)
+                showToast(
+                  `Sebagian teks gagal diterjemahkan — ${failedLeft} teks dibiarkan aslinya`,
+                );
+              else showToast("Halaman diterjemahkan");
+            } else if (!pending.retriedEmpty) {
+              window.setTimeout(() => {
+                if (!trPageRef.current[senderId]?.enabled) return;
+                if (trPendingRef.current?.tabId === senderId) return;
+                requestPageTranslateCollect(senderId, senderFrame, {
+                  retriedEmpty: true,
+                });
+              }, 1500);
+            } else {
+              setTrPageEntry(senderId, { enabled: false, done: 0, total: 0 });
+              showToast("Tidak ada teks yang terdeteksi di halaman ini");
+            }
             return;
           }
-          setTrPageEntry(senderId, { enabled: true, done, total });
-          void runPageTranslate(senderId, pending.requestId, fresh, total, done, {
-            quiet: true,
-          }).then(() => scheduleTrRecollect(senderId, 0));
+          const knownFirst = trDoneTextsRef.current.get(senderId);
+          stream.freshSeen += items.filter(
+            (it) => !knownFirst?.has(it.text),
+          ).length;
+          setTrPageEntry(senderId, { enabled: true, total });
+          // done0 = jumlah id yang SUDAH diterapkan tab ini (bukan
+          // d.done — dulu d.done (= total) dipakai di sini sehingga
+          // persen mulai dari 100% lalu melampaui total).
+          const done0 = trPageRef.current[senderId]?.done ?? 0;
+          // Keputusan recollect sesudah runner selesai: collect ulang
+          // hanya menerjemahkan teks BARU; berhenti sesudah 2 collect
+          // berturut-turut tanpa teks baru (zeroStreak).
+          const streamRequestId = stream.requestId;
+          const afterStream = () => {
+            const st = trStreamRef.current.get(senderId);
+            // Stream sudah diganti (collect baru) / dihapus (toggle
+            // OFF): pemilik baru yang menjadwalkan.
+            if (!st || st.requestId !== streamRequestId) return;
+            trStreamRef.current.delete(senderId);
+            if (st.recollect) {
+              if ((st.freshSeen ?? 0) === 0) {
+                const streak = (st.zeroStreak ?? 0) + 1;
+                setTrPageEntry(senderId, { done: st.total, total: st.total });
+                if (streak < 2) scheduleTrRecollect(senderId, streak);
+              } else {
+                scheduleTrRecollect(senderId, 0);
+              }
+            } else {
+              scheduleTrRecollect(senderId, 0);
+            }
+          };
+          if (trRunnerActiveRef.current.has(senderId)) {
+            // Runner lain masih jalan (mis. followUp observer): chunk
+            // ini masuk antreannya; keputusan recollect dijalankan
+            // sesudah runner itu selesai.
+            const q = trQueueRef.current.get(senderId) ?? [];
+            q.push(...items);
+            trQueueRef.current.set(senderId, q);
+            const cbs = trAfterRunRef.current.get(senderId) ?? [];
+            cbs.push(afterStream);
+            trAfterRunRef.current.set(senderId, cbs);
+            return;
+          }
+          void runPageTranslate(
+            senderId,
+            stream.requestId,
+            items,
+            total,
+            done0,
+            stream.recollect
+              ? { quiet: true, showProgress: true }
+              : undefined,
+          ).then(() => {
+            drainTrOcrQueue(senderId);
+            runTrAfterRun(senderId);
+            afterStream();
+          });
           return;
         }
-        setTrPageEntry(senderId, { enabled: true, done, total });
-        void runPageTranslate(senderId, pending.requestId, allItems, total, done).then(
-          () => scheduleTrRecollect(senderId, 0),
+        // Chunk susulan dari stream yang sama: requestId lain = basi.
+        if (stream.requestId !== d.requestId) return;
+        stream.received = done;
+        if (done >= total) stream.open = false;
+        const knownChunk = trDoneTextsRef.current.get(senderId);
+        const freshChunk = items.filter(
+          (it) =>
+            !knownChunk?.has(it.text) &&
+            !trInflightTextsRef.current.has(it.text),
         );
+        stream.freshSeen += freshChunk.length;
+        if (freshChunk.length > 0) {
+          const q = trQueueRef.current.get(senderId) ?? [];
+          q.push(...freshChunk);
+          trQueueRef.current.set(senderId, q);
+        }
         return;
       }
       if (data.type === "pijar-translate-state") {
@@ -3058,6 +4118,21 @@ export default function Page() {
             if (!f) return;
             if (!trPageRef.current[senderId]?.enabled) return;
             if (trPendingRef.current?.tabId === senderId) return;
+            // FIX2 (item 3): sama seperti onLoad di atas — navigasi SPA
+            // saat run sedang jalan untuk dokumen yang sama tidak perlu
+            // collect susulan (konten baru ditangkap observer more:true
+            // + recollect); collect susulan hanya akan membunuh runner
+            // lewat gen bump. Dokumen baru / tidak ada run aktif tetap
+            // collect ulang seperti semula.
+            const knownDocNav = trCollectDocRef.current.get(senderId);
+            const sameDocNav =
+              !!knownDocNav &&
+              !!f.contentDocument &&
+              knownDocNav === f.contentDocument;
+            const runActiveNav =
+              trRunnerActiveRef.current.has(senderId) ||
+              trStreamRef.current.has(senderId);
+            if (sameDocNav && runActiveNav) return;
             requestPageTranslateCollect(senderId, f);
           }, 800);
         }
@@ -3828,7 +4903,26 @@ export default function Page() {
   useEffect(() => {
     if (!chromeHidden) return;
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setChromeHidden(false);
+      if (e.key !== "Escape") return;
+      // Rantai prioritas Esc (§4.3 peta): sheet / panel pintasan /
+      // vault menutup DULU — jangan tampilkan Chrome di tekanan yang
+      // sama (TEMUAN 1 item 6, Des 2026: Esc#1 dulu selalu restore
+      // Chrome sementara vault tetap terbuka).
+      // AKAR MASALAH (terbukti via trace listener): setState di
+      // listener ini memicu flush React sinkron DI TENGAH dispatch
+      // keydown — cleanup effect lalu menghapus listener Esc vault
+      // sebelum gilirannya, jadi vault tidak pernah tertutup di Esc#1.
+      // Dengan skip di sini (tanpa setState), tidak ada flush dan
+      // listener vault jalan normal: Esc#1 tutup vault (Chrome tetap
+      // hidden), Esc#2 tampilkan Chrome. Cek via ref (closure efek
+      // ini hanya di-re-register saat chromeHidden berubah).
+      if (
+        gsheetRef.current ||
+        shortcutsOpenRef.current ||
+        vaultOpenRef.current
+      )
+        return;
+      setChromeHidden(false);
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -4299,9 +5393,31 @@ export default function Page() {
                   // baru (navigasi penuh / reload) kehilangan status
                   // terjemah. Bila tab ini masih terjemah-aktif, kumpulkan
                   // ulang dari dokumen baru (pola notifyDesktopMode).
+                  // FIX2 (item 3): load event yang TERLAMBAT dari dokumen
+                  // yang SAMA (picu terjemah <1 dtk sesudah h1, halaman
+                  // belum selesai dimuat) JANGAN memicu collect susulan:
+                  // run sudah jalan untuk dokumen ini, dan collect susulan
+                  // menaikkan trGenRef (runner jadi stale + mati
+                  // diam-diam) lalu timeoutnya bisa mematikan mode
+                  // (terbukti probe fix2-early: gap null 133 dtk).
+                  // Lewati bila run/collect/stream masih aktif DAN
+                  // dokumennya sama (contentDocument identik). Dokumen
+                  // BARU (navigasi penuh — contentDocument berganti)
+                  // tetap collect ulang seperti semula.
                   if (trPageRef.current[tab.id]?.enabled) {
-                    setTrPageEntry(tab.id, { done: 0, total: 0 });
-                    requestPageTranslateCollect(tab.id, frame);
+                    const knownDoc = trCollectDocRef.current.get(tab.id);
+                    const sameDoc =
+                      !!knownDoc &&
+                      !!frame.contentDocument &&
+                      knownDoc === frame.contentDocument;
+                    const runActive =
+                      trRunnerActiveRef.current.has(tab.id) ||
+                      trPendingRef.current?.tabId === tab.id ||
+                      trStreamRef.current.has(tab.id);
+                    if (!(sameDoc && runActive)) {
+                      setTrPageEntry(tab.id, { done: 0, total: 0 });
+                      requestPageTranslateCollect(tab.id, frame);
+                    }
                   }
                   // TERJEMAH GAMBAR (OCR): dokumen baru kehilangan overlay
                   // shim; bila tombol OCR manual menyala, jalankan lagi
@@ -4666,12 +5782,14 @@ export default function Page() {
           Google" membuka bottom sheet, "Salin" menyalin teks terseleksi,
           "Terjemah" membuka sheet yang sama dalam mode terjemahan
           (POST /api/translate), "ChatGPT" menyalin soal lalu membuka
-          ChatGPT di browser asli (tab-dalam-web terbukti tidak bisa
-          kirim pesan — lihat openChatGPT). Diposisikan fixed dari
+          ChatGPT sebagai jendela popup (bukan tab baru — lihat
+          openChatGPT; tab-dalam-web terbukti tidak bisa kirim pesan).
+          Diposisikan fixed dari
           placeSelBubble (sudah di-clamp). */}
       {selBubble && !gsheet && (
         <div
           className="gsel-bubble"
+          ref={bubbleElRef}
           data-gsel
           data-testid="gsel-bubble"
           role="dialog"
@@ -4919,7 +6037,14 @@ export default function Page() {
                     ))}
                   </div>
                   <div className="gsheet-source">
-                    Hasil dari {gsearch.source === "brave" ? "Brave" : "Bing"}
+                    Hasil dari{" "}
+                    {gsearch.source === "brave"
+                      ? "Brave"
+                      : gsearch.source === "wikipedia"
+                        ? "Wikipedia"
+                        : gsearch.source === "mixed"
+                          ? "Wikipedia dan Bing"
+                          : "Bing"}
                   </div>
                 </>
               )}
@@ -4984,3 +6109,4 @@ export default function Page() {
     </div>
   );
 }
+

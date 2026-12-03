@@ -27,6 +27,10 @@ import type { NextRequest } from "next/server";
  * it to /pijar/portal/ocr/... and the worker/wasm/lang files come back
  * as Pijar login HTML (or upstream nginx 404), so OCR silently never
  * loads. Same trap as /api/translate before it got its exclusion.
+ * ITEM 2 (Des 2026): /api/img is this app's own image relay for OCR —
+ * without this exclusion it is rewritten to /pijar/portal/api/img and
+ * the shim gets Pijar HTML instead of image bytes, so cross-origin
+ * images stay un-OCR-able. Same trap as /api/gsearch above.
  * P2-6: standard non-Pijar paths (/favicon.ico, /robots.txt, the manifest,
  * /.well-known/*) are also excluded — they used to be rewritten to the
  * portal and fire a slow upstream 404 on every page load.
@@ -98,6 +102,7 @@ export function middleware(req: NextRequest) {
     pathname === "/shim.js" ||
     pathname === "/api/gsearch" ||
     pathname === "/api/translate" ||
+    pathname === "/api/img" ||
     pathname.startsWith("/ocr/") ||
     pathname.startsWith("/_next") ||
     pathname.startsWith("/pijar") ||

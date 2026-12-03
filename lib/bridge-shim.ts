@@ -390,6 +390,13 @@ function prefixRootRelative(u){
     if(u.indexOf(window.location.origin) === 0) u = u.slice(window.location.origin.length);
     if(u.charAt(0) !== "/" || u.charAt(1) === "/") return u;
     if(u.indexOf("/pijar/") === 0 || u.indexOf("/pijar-api/") === 0 || u.indexOf("/web/") === 0 || u.indexOf("/_next/") === 0) return u;
+    /* ITEM 2 (Des 2026): relay gambar OCR /api/img adalah rute milik
+       aplikasi ini — jangan diprefix ke relay halaman (di halaman
+       exam/generic, fetch shim ke /api/img akan jadi
+       /pijar-api/exam/api/img atau /web/<host>/api/img dan tidak
+       pernah mencapai route Next.js; tanpa ini gambar lintas-origin
+       tetap tidak bisa di-OCR). */
+    if(u === "/api/img" || u.indexOf("/api/img?") === 0) return u;
     return base + u;
   }catch(e){ return u; }
 }
@@ -2159,6 +2166,9 @@ try{
   var __gselLastAt = 0;
   var __gselTimer = 0;
   var __gselSaved = { text: "", at: 0 };
+  /* Keadaan saat mousedown terakhir (capture) — dipakai pembeda
+     klik-batal vs situs-menghapus di penangkap P2 di bawah. */
+  var __gselDown = { x: 0, y: 0, hadSel: false };
   /* Shadow DOM (P1): kumpulkan semua shadow root (termasuk bersarang)
      di dokumen ini. Dipakai untuk membaca seleksi di dalam shadow tree
      (window.getSelection tidak mencakupnya) dan memasang listener
@@ -2236,7 +2246,15 @@ try{
       var t = (text || "").replace(/\\s+/g, " ").trim();
       var now = Date.now();
       if(!t){
-        if(__gselLast !== ""){ __gselLast = ""; window.parent.postMessage({ type: "pijar-selection", text: "", rect: null }, window.location.origin); }
+        /* Seleksi kosong: laporkan pembatalan ke parent DAN bersihkan
+           __gselSaved — tanpa ini, klik polos berikutnya di halaman
+           (<2 dtk, penangkap capture-mouseup P2) mem-posting ulang teks
+           basi sehingga gelembung hantu muncul sesaat (bug "nge-stay"
+           item 1, Des 2026 — terbukti di uji ulang: gelembung muncul
+           lagi +100 ms sesudah batal seleksi). Penyelamatan P2 tetap
+           jalan: ia membaca __gselSaved SEBELUM laporan kosong ini
+           (saat mouseup), bukan sesudahnya. */
+        if(__gselLast !== ""){ __gselLast = ""; try{ __gselSaved = { text: "", at: 0 }; }catch(e){} window.parent.postMessage({ type: "pijar-selection", text: "", rect: null }, window.location.origin); }
         return;
       }
       if(t.length > 500) t = t.slice(0, 500);
@@ -2264,19 +2282,43 @@ try{
          capture mouseup (berjalan sebelum handler bubble situs yang
          membersihkan seleksi); bila seleksi sudah kosong tapi ada
          seleksi terakhir <2 dtk, laporkan yang terakhir. Hanya baca —
-         TIDAK pernah preventDefault / memblokir mouseup. */
-      __addInternal(document, "mouseup", function(){
+         TIDAK pernah preventDefault / memblokir mouseup.
+         PEMBEDA KLIK-BATAL (item 1, Des 2026): klik polos untuk
+         membatalkan seleksi (mousedown diawali seleksi non-kosong,
+         mouseup di titik yang sama tanpa drag, seleksi kini kosong)
+         adalah user yang membatalkan — BUKAN situs yang menghapus.
+         Tanpa pembeda ini, tiap klik batal mem-posting ulang teks basi
+         dan gelembung hantu muncul +100 ms (terbukti di uji ulang).
+         __gselDown merekam keadaan saat mousedown (capture); rescue
+         dilewati hanya untuk klik polos semacam itu — drag-select yang
+         dihapus situs (mouse bergerak) tetap diselamatkan. */
+      __addInternal(document, "mousedown", function(e){
+        try{
+          var __ds = null;
+          try{ __ds = window.getSelection ? window.getSelection() : null; }catch(e2){}
+          var __dt = "";
+          try{ __dt = __ds ? __ds.toString() : ""; }catch(e2){}
+          __gselDown = { x: (e && typeof e.clientX === "number") ? e.clientX : 0, y: (e && typeof e.clientY === "number") ? e.clientY : 0, hadSel: !!(__dt && __dt.trim()) };
+        }catch(e2){}
+      }, true);
+      __addInternal(document, "mouseup", function(e){
         try{
           var __sel = null;
-          try{ __sel = window.getSelection ? window.getSelection() : null; }catch(e){}
+          try{ __sel = window.getSelection ? window.getSelection() : null; }catch(e2){}
           var __cur = "";
-          try{ __cur = __sel ? __sel.toString() : ""; }catch(e){}
+          try{ __cur = __sel ? __sel.toString() : ""; }catch(e2){}
           if(!__cur || !__cur.trim()){
-            if(__gselSaved.text && Date.now() - __gselSaved.at < 2000){
-              window.parent.postMessage({ type: "pijar-selection", text: __gselSaved.text, rect: null, vw: window.innerWidth, vh: window.innerHeight }, window.location.origin);
+            var __dx = 0, __dy = 0;
+            try{ __dx = (e && typeof e.clientX === "number") ? e.clientX - __gselDown.x : 0; __dy = (e && typeof e.clientY === "number") ? e.clientY - __gselDown.y : 0; }catch(e2){}
+            var __plainClickDismiss = false;
+            try{ __plainClickDismiss = !!(__gselDown.hadSel && Math.abs(__dx) <= 6 && Math.abs(__dy) <= 6); }catch(e2){}
+            if(!__plainClickDismiss){
+              if(__gselSaved.text && Date.now() - __gselSaved.at < 2000){
+                window.parent.postMessage({ type: "pijar-selection", text: __gselSaved.text, rect: null, vw: window.innerWidth, vh: window.innerHeight }, window.location.origin);
+              }
             }
           }
-        }catch(e){}
+        }catch(e2){}
       }, true);
       __gselAttachShadow();
     }
@@ -2324,6 +2366,11 @@ try{
      (lihat __trVisible) — WeakMap baru tiap pass, dibuat di
      __trCollect / __trReapply. */
   var __trVisCache = null;
+  /* VIEWPORT-FIRST (DESAIN §4.1, 3 Des 2026): cache posisi viewport
+     per parent selama satu pass (lihat __trVpInfo) — pola yang sama
+     seperti __trVisCache, supaya satu getBoundingClientRect per
+     elemen, bukan per node. */
+  var __trVpCache = null;
   var __trIdByNode = new WeakMap();
   var __trNodeById = {};
   var __trTranslatedById = {};
@@ -2470,6 +2517,42 @@ try{
       return vis;
     }catch(e){ return true; }
   }
+  /* VIEWPORT-FIRST (DESAIN §4.1): posisi node terhadap viewport —
+     read-only (tidak memalsukan ukuran / tidak menyembunyikan apa
+     pun dari halaman). Kategori: 0 = di viewport (terlihat user),
+     1 = di bawah fold, 2 = di atas viewport (sudah dilewati scroll),
+     3 = tanpa info rect (atribut). "top" dipakai pengurutan di
+     dalam viewport (atas dulu — yang paling atas terlihat pertama).
+     Di mode desktop (halaman diperkecil) getBoundingClientRect
+     mengembalikan koordinat sesudah transform — itu yang benar
+     untuk "terlihat oleh user"; tidak ada penyesuaian scale. */
+  function __trVpInfo(node){
+    try{
+      var el = node.parentElement;
+      if(!el) return { cat: 3, top: 0 };
+      try{
+        if(__trVpCache){
+          var ci = __trVpCache.get(el);
+          if(ci) return ci;
+        }
+      }catch(e){}
+      var info = { cat: 3, top: 0 };
+      try{
+        var rect = el.getBoundingClientRect();
+        if(rect){
+          var ih = window.innerHeight || 0;
+          var iw = window.innerWidth || 0;
+          var top = rect.top, bottom = rect.bottom, left = rect.left, right = rect.right;
+          if(bottom > 0 && top < ih && right > 0 && left < iw) info = { cat: 0, top: top };
+          else if(top >= ih) info = { cat: 1, top: top };
+          else if(bottom <= 0) info = { cat: 2, top: top };
+          else info = { cat: 1, top: top };
+        }
+      }catch(e){}
+      try{ if(__trVpCache) __trVpCache.set(el, info); }catch(e){}
+      return info;
+    }catch(e){ return { cat: 3, top: 0 }; }
+  }
   function __trWrap(orig, translated){
     try{
       var lead = "";
@@ -2497,7 +2580,28 @@ try{
               var orig = "";
               try{ orig = __trOriginal.get(node) || ""; }catch(e){}
               var id = __trNodeId(node, pfx);
-              if(id) items.push({ id: id, text: (orig || val).trim() });
+              if(id){
+                /* VIEWPORT-FIRST + CONTENT-FIRST: tag + kategori
+                   pengurutan (diurutkan di __trCollect; _cat/_top/
+                   _main dihapus sebelum kirim). _main = 1 bila node
+                   berada di dalam <main>/<article> — konten artikel
+                   didahulukan atas chrome header/nav/banner di
+                   viewport yang sama (FIX-FV: tanpa ini 12 item
+                   pertama hampir semuanya chrome dan h1 bisa
+                   terdorong keluar batch pertama). Halaman tanpa
+                   <main>/<article> tidak punya _main -> urutan lama
+                   (tidak ada perubahan perilaku). */
+                var vpi = __trVpInfo(node);
+                var inMain = 0;
+                try{
+                  var pe = node.parentElement;
+                  if(pe && pe.closest && pe.closest("main,article")) inMain = 1;
+                }catch(e){}
+                var it = { id: id, text: (orig || val).trim(), _cat: vpi.cat, _top: vpi.top };
+                if(inMain) it._main = 1;
+                if(vpi.cat === 0) it.vp = 1;
+                items.push(it);
+              }
             }
           }catch(e){}
         });
@@ -2539,7 +2643,7 @@ try{
                 var aid = "attr:" + (__trNextAttrId++);
                 __trAttrById[aid] = el;
                 __trAttrOrig[aid] = { el: el, attr: an, orig: storedOrig };
-                items.push({ id: aid, text: storedOrig.trim() });
+                items.push({ id: aid, text: storedOrig.trim(), _cat: 3, _top: 0 });
               }catch(e){}
             }
           }
@@ -2562,7 +2666,32 @@ try{
     var items = [];
     /* PERF-SATSET: reset cache visibilitas untuk pass ini. */
     try{ __trVisCache = (typeof WeakMap !== "undefined") ? new WeakMap() : null; }catch(e){ __trVisCache = null; }
+    try{ __trVpCache = (typeof WeakMap !== "undefined") ? new WeakMap() : null; }catch(e){ __trVpCache = null; }
     try{ __trCollectFromDoc(document, "0", items); }catch(e){}
+    /* VIEWPORT-FIRST + CONTENT-FIRST (DESAIN §4.1, FIX-FV): urutkan
+       sebelum dikirim — (a) di viewport, konten <main>/<article>
+       dulu (top menaik), baru chrome header/nav/banner (top menaik);
+       (b) di bawah fold, urutan dokumen; (c) di atas viewport,
+       urutan dokumen; (d) atribut, terakhir. Sort stabil (JS modern)
+       jadi urutan dokumen di dalam satu kategori dipertahankan.
+       Chunk pertama (200 item) = viewport. _cat/_top/_main hanya
+       untuk pengurutan — dihapus sebelum kirim; vp:1 dipertahankan
+       sebagai tag (parent mengabaikannya). */
+    try{
+      items.sort(function(a, b){
+        var ca = (a && typeof a._cat === "number") ? a._cat : 3;
+        var cb = (b && typeof b._cat === "number") ? b._cat : 3;
+        if(ca !== cb) return ca - cb;
+        var ma = (a && a._main) ? 0 : 1;
+        var mb = (b && b._main) ? 0 : 1;
+        if(ma !== mb) return ma - mb;
+        if(ca === 0) return ((a._top || 0) - (b._top || 0));
+        return 0;
+      });
+      for(var si = 0; si < items.length; si++){
+        try{ delete items[si]._cat; delete items[si]._top; delete items[si]._main; }catch(e){}
+      }
+    }catch(e){}
     return items;
   }
   function __trApply(items){
@@ -2810,12 +2939,83 @@ try{
     });
     return __trOcrWorkerPromise;
   }
+  /* ITEM 2 — relay gambar lintas-origin untuk OCR (Des 2026).
+     AKAR MASALAH (dibuktikan dari public/ocr/tesseract.min.js,
+     loadImage Tesseract.js v6): recognize(<img>) me-fetch() img.src
+     apa adanya (mode CORS) lalu arrayBuffer(); recognize(<canvas>)
+     memanggil toBlob(). Gambar login Pijar (logo
+     pijar_sekolah_white.png + ilustrasi Il_login_new.svg) disajikan
+     dari CDN Aliyun OSS tanpa header Access-Control-Allow-Origin —
+     fetch() Tesseract selalu gagal CORS -> recognize() reject ->
+     OCR 0 baris ("tidak ada teks") + belasan console error tiap
+     "Terjemah halaman" ON. Jalur canvas pun gagal: drawImage gambar
+     lintas-origin menodai canvas sehingga toBlob/getImageData
+     melempar SecurityError.
+     PERBAIKAN: sebelum recognize, gambar <img> lintas-origin
+     diambil dulu lewat relay same-origin /api/img?u=<url> (server
+     mem-proxy byte-nya + mengembalikan header CORS yang benar),
+     lalu dikenali dari Image same-origin (blob URL): fetch()
+     Tesseract tidak kena CORS, canvas tidak ternoda. Blob URL
+     di-cache per src supaya satu gambar tidak di-relay berulang.
+     Gagal relay (timeout 10 dtk / upstream 4xx-5xx / bukan gambar)
+     = fallback ke elemen asli (perilaku lama: gambar itu 0 baris,
+     halaman tetap diterjemahkan). Canvas tidak disentuh: canvas
+     yang sudah ternoda tetap tidak bisa dibaca siapa pun, dan itu
+     di luar jangkauan item ini. */
+  var __trOcrProxyBySrc = {};
+  function __trOcrCleanImgEl(el, img){
+    try{
+      if(!el || !img || img.kind !== "img") return Promise.resolve(el);
+      var src = "";
+      try{ src = el.currentSrc || el.src || ""; }catch(e){}
+      if(!src || src.indexOf("data:") === 0 || src.indexOf("blob:") === 0) return Promise.resolve(el);
+      var cross = false;
+      try{
+        var u = new URL(src, window.location.href);
+        cross = (u.protocol === "http:" || u.protocol === "https:") && u.origin !== window.location.origin;
+      }catch(e){ return Promise.resolve(el); }
+      if(!cross) return Promise.resolve(el);
+      var hit = __trOcrProxyBySrc[src];
+      if(hit && hit.img && hit.img.complete && hit.img.naturalWidth) return Promise.resolve(hit.img);
+      return new Promise(function(resolve){
+        var ctl = null;
+        try{ ctl = new AbortController(); }catch(e){}
+        var to = window.setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} }, 10000);
+        var opts = ctl ? { signal: ctl.signal } : undefined;
+        window.fetch("/api/img?u=" + encodeURIComponent(src), opts).then(function(res){
+          window.clearTimeout(to);
+          if(!res || !res.ok) throw new Error("img-relay-" + (res && res.status));
+          return res.blob();
+        }).then(function(blob){
+          if(!blob || !blob.size) throw new Error("img-relay-empty");
+          var url = URL.createObjectURL(blob);
+          var im = new Image();
+          im.onload = function(){
+            try{ im.__trOcrProxied = true; }catch(e){}
+            __trOcrProxyBySrc[src] = { url: url, img: im };
+            resolve(im);
+          };
+          im.onerror = function(){ try{ URL.revokeObjectURL(url); }catch(e){} resolve(el); };
+          im.src = url;
+        }).catch(function(){ window.clearTimeout(to); resolve(el); });
+      });
+    }catch(e){ return Promise.resolve(el); }
+  }
   function __trOcrSourceFor(el, img){
     try{
       var maxSide = 1600;
       var w = img.w, h = img.h;
-      if(w <= 2000 && h <= 2000) return { src: el, w: w, h: h };
-      var scale = Math.min(maxSide / w, maxSide / h);
+      /* Gambar yang sudah di-relay (__trOcrProxied): SELALU rasterisasi
+         lewat canvas, bukan hanya saat >2000 px. Dua alasan: (1) SVG —
+         byte mentah SVG tidak bisa didekode Tesseract/leptonica, tapi
+         hasil raster canvas = PNG yang bisa; (2) canvas dari Image
+         same-origin (blob) tidak ternoda, jadi toBlob() di loadImage
+         aman. Gambar raster biasa hanya membayar satu rasterisasi
+         ekstra yang sama persis ukurannya. */
+      var forceCanvas = false;
+      try{ forceCanvas = !!el.__trOcrProxied; }catch(e){}
+      if(!forceCanvas && w <= 2000 && h <= 2000) return { src: el, w: w, h: h };
+      var scale = forceCanvas ? Math.min(1, maxSide / w, maxSide / h) : Math.min(maxSide / w, maxSide / h);
       var nw = Math.max(1, Math.round(w * scale));
       var nh = Math.max(1, Math.round(h * scale));
       var cv = (el.ownerDocument || document).createElement("canvas");
@@ -2923,39 +3123,45 @@ try{
           var el = __trOcrById[img.id];
           if(!el) return;
           var key = __trOcrCacheKeyFor(img);
-          var prep = __trOcrSourceFor(el, img);
-          var work = null;
-          try{
-            work = worker.recognize(prep.src, {}, { text: true, blocks: true });
-          }catch(e){
-            try{ work = worker.recognize(el.toDataURL("image/png"), {}, { text: true, blocks: true }); }
-            catch(e2){ work = Promise.reject(e2); }
-          }
-          return Promise.race([
-            work,
-            new Promise(function(_, rej){ window.setTimeout(function(){ rej(new Error("ocr-image-timeout")); }, 15000); })
-          ]).then(function(res){
-            var lines = __trOcrLinesFromBlocks(res && res.data ? res.data.blocks : null);
-            /* Buang baris sampah (conf <50) bila masih ada baris
-               bagus (≥50) — di halaman nyata label diagram yang
-               terbaca sepotong ("Hap", conf 30) ikut jadi overlay
-               berisi terjemahan ngawur. Bila SEMUA baris jelek,
-               pertahankan semuanya (lebih baik dari tidak ada). */
-            var goodLines = lines.filter(function(l){ return (l.conf || 0) >= 50; });
-            if(goodLines.length > 0 && goodLines.length < lines.length) lines = goodLines;
-            var confSum = 0;
-            lines.forEach(function(l){ confSum += (l.conf || 0); });
-            var avg = lines.length ? confSum / lines.length : 0;
-            if((lines.length === 0 || avg < 60) && img.alt && img.alt.trim()){
-              lines = [{ text: img.alt.trim(), conf: 0, bbox: { x0: 0, y0: 0, x1: prep.w, y1: prep.h }, fallback: true }];
+          /* ITEM 2: gambar lintas-origin dibersihkan dulu lewat relay
+             /api/img (lihat __trOcrCleanImgEl) — tanpa ini fetch()
+             Tesseract kena CORS dan gambar itu selalu 0 baris. */
+          return __trOcrCleanImgEl(el, img).then(function(cleanEl){
+            var srcEl = cleanEl || el;
+            var prep = __trOcrSourceFor(srcEl, img);
+            var work = null;
+            try{
+              work = worker.recognize(prep.src, {}, { text: true, blocks: true });
+            }catch(e){
+              try{ work = worker.recognize(srcEl.toDataURL("image/png"), {}, { text: true, blocks: true }); }
+              catch(e2){ work = Promise.reject(e2); }
             }
-            __trOcrCache[key] = { lines: lines, imgW: prep.w, imgH: prep.h };
-            __trOcrPost(img.id, lines, prep.w, prep.h, requestId);
-          }).catch(function(e){
-            __trOcrCache[key] = { lines: [], imgW: prep.w, imgH: prep.h };
-            /* Gambar gagal di-OCR tetap diposting (0 baris) supaya
-               hitung job selesai dan parent tidak menunggu selamanya. */
-            __trOcrPost(img.id, [], prep.w, prep.h, requestId);
+            return Promise.race([
+              work,
+              new Promise(function(_, rej){ window.setTimeout(function(){ rej(new Error("ocr-image-timeout")); }, 15000); })
+            ]).then(function(res){
+              var lines = __trOcrLinesFromBlocks(res && res.data ? res.data.blocks : null);
+              /* Buang baris sampah (conf <50) bila masih ada baris
+                 bagus (≥50) — di halaman nyata label diagram yang
+                 terbaca sepotong ("Hap", conf 30) ikut jadi overlay
+                 berisi terjemahan ngawur. Bila SEMUA baris jelek,
+                 pertahankan semuanya (lebih baik dari tidak ada). */
+              var goodLines = lines.filter(function(l){ return (l.conf || 0) >= 50; });
+              if(goodLines.length > 0 && goodLines.length < lines.length) lines = goodLines;
+              var confSum = 0;
+              lines.forEach(function(l){ confSum += (l.conf || 0); });
+              var avg = lines.length ? confSum / lines.length : 0;
+              if((lines.length === 0 || avg < 60) && img.alt && img.alt.trim()){
+                lines = [{ text: img.alt.trim(), conf: 0, bbox: { x0: 0, y0: 0, x1: prep.w, y1: prep.h }, fallback: true }];
+              }
+              __trOcrCache[key] = { lines: lines, imgW: prep.w, imgH: prep.h };
+              __trOcrPost(img.id, lines, prep.w, prep.h, requestId);
+            }).catch(function(e){
+              __trOcrCache[key] = { lines: [], imgW: prep.w, imgH: prep.h };
+              /* Gambar gagal di-OCR tetap diposting (0 baris) supaya
+                 hitung job selesai dan parent tidak menunggu selamanya. */
+              __trOcrPost(img.id, [], prep.w, prep.h, requestId);
+            });
           });
         });
       });

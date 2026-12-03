@@ -14,13 +14,35 @@
 // Karena itu route ini:
 //  1. memakai Brave Search API (JSON resmi) BILA env
 //     BRAVE_SEARCH_API_KEY dipasang — lihat CONFIG di bawah;
-//  2. fallback ke scrape Bing langsung server-side (RSS dulu, lalu HTML)
+//  2. memakai Wikipedia bahasa Indonesia (OpenSearch API resmi, tanpa
+//     key) sebagai sumber utama untuk query Indonesia: hasilnya
+//     diutamakan di atas Bing karena Bing untuk query Indonesia sering
+//     mengembalikan hasil Spanyol / salah query / pornografi;
+//  3. fallback ke scrape Bing langsung server-side (RSS dulu, lalu HTML)
 //     dengan filter KEAMANAN + RELEVANSI yang ketat: hasil pornografi
-//     dan hasil yang judul/URL-nya tidak mengandung satu pun kata kunci
+//     dan hasil yang judulnya tidak mengandung satu pun kata kunci
 //     query DIBUANG; bila setelah filter tidak ada hasil -> status
 //     "empty" (sheet menampilkan pesan jujur + tombol "Buka di tab
 //     baru"), bukan hasil query-salah.
-//  3. TIDAK PERNAH memakai Google (akan kena /sorry/ juga).
+//  4. Bila hasil gabungan masih < 3, fallback kata-per-kata: tiap kata
+//     kunci query dicari terpisah (Wikipedia dulu, lalu Bing) —
+//     frasa multi-kata seperti "perangkat fotosintesis" yang 0 hasil
+//     sebagai frasa utuh masih bisa mengembalikan artikel kata
+//     terpentingnya ("Fotosintesis").
+//  5. TIDAK PERNAH memakai Google (akan kena /sorry/ juga).
+//
+// Perbaikan Item 4 (3 Des 2026, bukti tes langsung dari VM ini):
+//  - RSS Bing sering hanya mengembalikan 1 item sampah (link ke
+//    pencarian Bing itu sendiri) dan kode lama langsung return —
+//    HTML yang berisi 10 hasil tidak pernah dicoba. Sekarang item
+//    RSS yang link-nya bing.com dibuang; bila tidak ada item RSS yang
+//    bisa dipakai, lanjut ke HTML.
+//  - Query frasa ("soal matematika") di Bing hanya mengembalikan
+//    definisi kamus kata "soal" (judul cocok 1 kata pendek) —
+//    sekarang hasil Bing untuk query multi-kata harus cocok >= 1 kata
+//    KUAT (panjang >= 5 huruf) atau >= 2 kata.
+//  - Hasil berdomain Indonesia (.id / id.wikipedia.org) didahulukan
+//    dalam urutan (bonus skor) di atas hasil Spanyol.
 //
 // CONFIG — Brave Search API (perbaikan sesungguhnya, butuh persetujuan
 // user karena signup meminta kartu kredit):
@@ -67,7 +89,13 @@ export type GSearchResponse = {
   status: GSearchStatus;
   query: string;
   results: GSearchResult[];
-  source: "brave" | "bing";
+  // "wikipedia": semua hasil dari Wikipedia bahasa Indonesia;
+  // "mixed": gabungan Wikipedia + Bing; "brave"/"bing" seperti dulu.
+  // CATATAN: footer sheet (app/page.tsx) saat ini hanya membedakan
+  // "brave" vs lainnya ("Bing") — label untuk "wikipedia"/"mixed"
+  // perlu satu baris penyesuaian di sana supaya jujur; displayUrl
+  // tiap hasil sudah menunjukkan domain aslinya.
+  source: "brave" | "bing" | "wikipedia" | "mixed";
   message?: string;
 };
 
@@ -209,9 +237,21 @@ function isSafe(r: GSearchResult): boolean {
  *  hasil query-salah ala Bing ("soal matematika" -> "Aktivasi Windows
  *  10", "fotosintesis" -> hasil acak) sehingga sheet menampilkan status
  *  empty, bukan hasil menyesatkan. Diurutkan: makin banyak kata kunci
- *  cocok (judul berbobot 2x, URL 1x), makin atas. */
+ *  cocok (judul berbobot 2x, URL 1x), makin atas.
+ *
+ *  Aturan tambahan (Item 4, 3 Des 2026):
+ *  - Query multi-kata: hasil harus cocok >= 1 kata KUAT (panjang
+ *    >= 5 huruf) ATAU >= 2 kata. Tanpa ini, frasa seperti
+ *    "soal matematika" lolos lewat definisi kamus kata "soal" saja
+ *    ("soal - Wiktionary", "SOAL | English translation") yang bukan
+ *    soal matematika. Query 1 kata / tanpa kata kuat memakai aturan
+ *    lama (>= 1 kata).
+ *  - Bonus urutan untuk domain Indonesia: host id.wikipedia.org atau
+ *    *.id naik (+6) supaya hasil Indonesia tampil di atas hasil
+ *    Spanyol Bing yang topiknya sama. */
 function filterRelevant(results: GSearchResult[], query: string): GSearchResult[] {
   const tokens = queryTokens(query);
+  const strongTokens = tokens.filter((t) => t.length >= 5);
   const seen = new Set<string>();
   const scored: { r: GSearchResult; score: number }[] = [];
   for (const r of results) {
@@ -231,12 +271,31 @@ function filterRelevant(results: GSearchResult[], query: string): GSearchResult[
     const urlN = norm(`${host} ${r.url}`);
     let titleScore = 0;
     let urlScore = 0;
+    let matchedTokens = 0;
+    let matchedStrong = 0;
     for (const t of tokens) {
-      if (titleN.includes(t)) titleScore += 2;
-      else if (urlN.includes(t)) urlScore += 1;
+      const inTitle = titleN.includes(t);
+      const inUrl = urlN.includes(t);
+      if (inTitle) {
+        titleScore += 2;
+        matchedTokens += 1;
+        if (strongTokens.includes(t)) matchedStrong += 1;
+      } else if (inUrl) {
+        urlScore += 1;
+      }
     }
     if (titleScore === 0) continue;
-    scored.push({ r, score: titleScore + urlScore });
+    if (
+      tokens.length >= 2 &&
+      strongTokens.length > 0 &&
+      matchedStrong === 0 &&
+      matchedTokens < 2
+    ) {
+      continue;
+    }
+    let score = titleScore + urlScore;
+    if (host === "id.wikipedia.org" || host.endsWith(".id")) score += 6;
+    scored.push({ r, score });
   }
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, MAX_RESULTS).map((s) => s.r);
@@ -329,6 +388,16 @@ function parseBingRss(xml: string): GSearchResult[] {
     const title = stripTags(t[1]);
     const url = stripTags(l[1]);
     if (!title || !url) continue;
+    // Item pertama RSS Bing selalu sampah: judul = query itu sendiri
+    // dengan link ke pencarian Bing (bukan hasil). Item seperti ini
+    // dibuang di sini supaya tidak menahan fallback ke HTML (Item 4).
+    let host = "";
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    if (host === "www.bing.com" || host === "bing.com") continue;
     out.push({
       title,
       url,
@@ -410,6 +479,88 @@ async function searchBing(
   }
 }
 
+/* ---------- Wikipedia bahasa Indonesia (OpenSearch, tanpa key) ----------
+ * Sumber utama untuk query Indonesia (Item 4, 3 Des 2026): Bing
+ * untuk query Indonesia terbukti mengembalikan hasil Spanyol, salah
+ * query total, atau pornografi — sementara OpenSearch id.wikipedia.org
+ * mengembalikan artikel Indonesia yang tepat untuk "fotosintesis",
+ * "sejarah indonesia", "biologi", "matematika" (diuji langsung).
+ * API resmi Wikimedia, gratis tanpa key; User-Agent deskriptif wajib
+ * menurut kebijakan Wikimedia. Deskripsi opensearch selalu kosong,
+ * jadi snippet diisi label jujur "Artikel Wikipedia bahasa Indonesia."
+ * Bila frasa utuh 0 hasil ("soal matematika", "perangkat
+ * fotosintesis"), dicoba kata-per-kata; hasil kata-per-kata hanya
+ * dipakai bila judulnya mengandung kata TERPANJANG query — tanpa ini,
+ * "perangkat fotosintesis" akan mengembalikan "Perangkat lunak"
+ * (perangkat lunak = software, bukan fotosintesis). */
+const WIKI_UA =
+  "siswa-pijarsekolah/1.0 (https://siswa-pijarsekolah.vercel.app/; school search sheet)";
+const WIKI_MAX = 5;
+
+async function searchWikipediaId(
+  query: string,
+  limit: number,
+): Promise<GSearchResult[]> {
+  try {
+    const url =
+      `https://id.wikipedia.org/w/api.php?action=opensearch` +
+      `&search=${encodeURIComponent(query)}&limit=${limit}` +
+      `&namespace=0&format=json`;
+    const { status, body } = await fetchText(url, {
+      "User-Agent": WIKI_UA,
+      Accept: "application/json",
+    });
+    if (status !== 200) return [];
+    const json = JSON.parse(body) as unknown;
+    if (!Array.isArray(json) || json.length < 4) return [];
+    const titles = json[1] as unknown;
+    const urls = json[3] as unknown;
+    if (!Array.isArray(titles) || !Array.isArray(urls)) return [];
+    const out: GSearchResult[] = [];
+    for (let i = 0; i < titles.length && i < urls.length; i += 1) {
+      const title = typeof titles[i] === "string" ? (titles[i] as string) : "";
+      const link = typeof urls[i] === "string" ? (urls[i] as string) : "";
+      if (!title || !/^https?:\/\//i.test(link)) continue;
+      out.push({
+        title,
+        url: link,
+        snippet: "Artikel Wikipedia bahasa Indonesia.",
+        displayUrl: displayUrlOf(link),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** Wikipedia untuk satu query: frasa utuh dulu (maks. 5); bila 0 hasil
+ *  dan query multi-kata, coba kata-per-kata (maks. 3 per kata) dengan
+ *  syarat judul mengandung kata terpanjang query. Hasil tetap
+ *  disaring filter keamanan + relevansi oleh pemanggil. */
+async function searchWikipediaIdForQuery(query: string): Promise<GSearchResult[]> {
+  const full = await searchWikipediaId(query, WIKI_MAX);
+  if (full.length > 0) return full.slice(0, WIKI_MAX);
+  const tokens = queryTokens(query);
+  if (tokens.length < 2) return [];
+  const longest = [...tokens].sort((a, b) => b.length - a.length)[0];
+  const longestN = norm(longest);
+  const seen = new Set<string>();
+  const out: GSearchResult[] = [];
+  for (const tok of tokens) {
+    const perWord = await searchWikipediaId(tok, 3);
+    for (const r of perWord) {
+      if (seen.has(r.url)) continue;
+      seen.add(r.url);
+      if (!norm(r.title).includes(longestN)) continue;
+      if (!isSafe(r)) continue;
+      out.push(r);
+      if (out.length >= WIKI_MAX) return out;
+    }
+  }
+  return out;
+}
+
 /* ---------- handler ---------- */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
@@ -460,10 +611,64 @@ export async function GET(req: NextRequest) {
     console.warn("[gsearch] Brave gagal (%s), fallback ke Bing", brave.error);
   }
 
-  // 2) Bing scrape.
-  const bing = await searchBing(query);
+  // 2) Wikipedia bahasa Indonesia + Bing scrape, paralel.
+  //    Wikipedia diutamakan (di atas) karena untuk query Indonesia
+  //    Bing sering mengembalikan hasil Spanyol / salah query / pornografi.
+  const [wikiRaw, bing] = await Promise.all([
+    searchWikipediaIdForQuery(query),
+    searchBing(query),
+  ]);
+  const wiki = filterRelevant(wikiRaw, query);
+  const bingFiltered = bing.blocked ? [] : filterRelevant(bing.results, query);
+
+  // Gabung: Wikipedia dulu, lalu Bing; dedupe URL; maks. 10.
+  const merged: GSearchResult[] = [];
+  const seenUrls = new Set<string>();
+  const wikiUrls = new Set(wiki.map((r) => r.url));
+  const bingUrls = new Set<string>();
+  for (const r of [...wiki, ...bingFiltered]) {
+    if (seenUrls.has(r.url)) continue;
+    seenUrls.add(r.url);
+    merged.push(r);
+    if (!wikiUrls.has(r.url)) bingUrls.add(r.url);
+    if (merged.length >= MAX_RESULTS) break;
+  }
+
+  // 3) Fallback kata-per-kata (Bing) bila hasil masih < 3 dan query
+  //    multi-kata: cari tiap kata kunci terpisah, saring terhadap
+  //    query asli (aturan kata kuat di filterRelevant tetap berlaku).
+  if (merged.length < 3) {
+    const tokens = queryTokens(query);
+    if (tokens.length >= 2 && !bing.blocked) {
+      const byLength = [...tokens]
+        .sort((a, b) => b.length - a.length)
+        .slice(0, 2);
+      const perWord = await Promise.all(byLength.map((t) => searchBing(t)));
+      for (const pw of perWord) {
+        if (pw.blocked) continue;
+        for (const r of filterRelevant(pw.results, query)) {
+          if (seenUrls.has(r.url)) continue;
+          seenUrls.add(r.url);
+          merged.push(r);
+          bingUrls.add(r.url);
+          if (merged.length >= MAX_RESULTS) break;
+        }
+        if (merged.length >= MAX_RESULTS) break;
+      }
+    }
+  }
+
   let body: GSearchResponse;
-  if (bing.blocked) {
+  if (merged.length > 0) {
+    const hasWiki = merged.some((r) => wikiUrls.has(r.url));
+    const hasBing = merged.some((r) => bingUrls.has(r.url));
+    body = {
+      status: "ok",
+      query,
+      results: merged,
+      source: hasWiki && hasBing ? "mixed" : hasWiki ? "wikipedia" : "bing",
+    };
+  } else if (bing.blocked) {
     body = {
       status: "blocked",
       query,
@@ -472,20 +677,13 @@ export async function GET(req: NextRequest) {
       message: "Bing memblokir pencarian ini dari server. Coba lagi, atau buka hasilnya sebagai tab.",
     };
   } else {
-    const filtered = filterRelevant(bing.results, query);
-    body =
-      filtered.length > 0
-        ? { status: "ok", query, results: filtered, source: "bing" }
-        : {
-            status: "empty",
-            query,
-            results: [],
-            source: "bing",
-            message:
-              bing.rawCount === 0
-                ? `Bing tidak mengembalikan hasil untuk "${query}".`
-                : `Bing tidak mengembalikan hasil yang relevan untuk "${query}".`,
-          };
+    body = {
+      status: "empty",
+      query,
+      results: [],
+      source: "mixed",
+      message: `Tidak ada hasil yang relevan untuk "${query}" di Wikipedia maupun Bing.`,
+    };
   }
   cacheSet(cacheKey, body);
   return NextResponse.json(body, { headers: { "Cache-Control": "no-store" } });

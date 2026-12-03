@@ -635,133 +635,133 @@ export default function FileVault({
           </button>
         </div>
 
-        {preview && (
-          <div
-            className="fv-preview-overlay"
-            onPointerDown={(e) => {
-              overlayDownRef.current = e.target === e.currentTarget;
-            }}
-            onClick={() => {
-              if (overlayDownRef.current) closePreview();
-              overlayDownRef.current = false;
-            }}
-            role="presentation"
-          >
-            <div
-              ref={previewBoxRef}
-              className="fv-preview-box"
-              role="dialog"
-              aria-modal="true"
-              aria-label={`Pratinjau ${preview.item.name}`}
-              onClick={(e) => e.stopPropagation()}
-              style={
-                previewPos || previewSize
-                  ? {
-                      transform: previewPos
-                        ? `translate(${previewPos.x}px, ${previewPos.y}px)`
-                        : undefined,
-                      width: previewSize ? previewSize.w : undefined,
-                      height: previewSize ? previewSize.h : undefined,
-                      // Ukuran hasil resize boleh sampai selebar/setinggi
-                      // viewport — lepas batas bawaan max-width/max-height.
-                      maxWidth: previewSize ? 'none' : undefined,
-                      maxHeight: previewSize ? 'none' : undefined,
-                    }
-                  : undefined
-              }
-            >
-              {/* Bilah atas popup pratinjau: pegang dan geser untuk memindah,
-                  tombol Sembunyikan langsung menyembunyikan popup. */}
-              <div
-                className="fv-preview-dragbar"
-                onPointerDown={onPreviewDragStart}
-                onPointerMove={onPreviewDragMove}
-                onPointerUp={onPreviewDragEnd}
-                onPointerCancel={onPreviewDragEnd}
-              >
-                <span className="fv-preview-grip" aria-hidden="true" />
-                <span className="fv-preview-draghint">Geser untuk memindah</span>
-                <button
-                  type="button"
-                  className="fv-preview-hide"
-                  onClick={closePreview}
-                  aria-label="Sembunyikan pratinjau"
-                >
-                  Sembunyikan
-                </button>
-                <button
-                  type="button"
-                  className="fv-preview-close"
-                  onClick={closePreview}
-                  aria-label="Tutup pratinjau"
-                >
-                  ✕
-                </button>
-              </div>
-              {/* Isi pratinjau: wadah yang bisa di-scroll — yang mengecil
-                  saat resize hanya jendelanya, isinya tetap utuh. */}
-              <div className="fv-preview-body">
-              {isImage(preview.item) ? (
-                <img
-                  className="fv-preview-img"
-                  src={preview.url}
-                  alt={preview.item.name}
-                />
-              ) : isTextItem(preview.item) ? (
-                previewTextState === 'loading' ? (
-                  <p className="fv-preview-loading">Memuat isi file…</p>
-                ) : previewTextState === 'error' ? (
-                  <p className="fv-preview-loading">
-                    Isi file tidak dapat dibaca.
-                  </p>
-                ) : (
-                  <pre className="fv-preview-text">{previewText ?? ''}</pre>
-                )
-              ) : isPdfItem(preview.item) ? (
-                <iframe
-                  className="fv-preview-pdf"
-                  src={preview.url}
-                  title={preview.item.name}
-                />
-              ) : (
-                <div className="fv-preview-info">
-                  <FileIcon />
-                  <p className="fv-preview-info-text">
-                    Pratinjau tidak tersedia untuk jenis file ini.
-                  </p>
-                  <p className="fv-preview-meta">
-                    {formatBytes(preview.item.size)} •{' '}
-                    {preview.item.type || 'file'}
-                  </p>
-                </div>
-              )}
-              <p className="fv-preview-name">{preview.item.name}</p>
-              <div className="fv-preview-actions">
-                <button
-                  type="button"
-                  className="fv-preview-download"
-                  onClick={() => handlePreviewDownload(preview.item)}
-                >
-                  Unduh
-                </button>
-              </div>
-              </div>
-              {/* Gagang resize di pojok kanan-bawah: seret untuk mengecilkan/
-                  membesarkan jendela pratinjau (isi tidak berubah). */}
-              <div
-                className="fv-preview-resize"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Ubah ukuran pratinjau"
-                onPointerDown={onPreviewResizeStart}
-                onPointerMove={onPreviewResizeMove}
-                onPointerUp={onPreviewResizeEnd}
-                onPointerCancel={onPreviewResizeEnd}
-              />
-            </div>
-          </div>
-        )}
       </div>
+      {preview && (
+        <div
+          className="fv-preview-overlay"
+          onPointerDown={(e) => {
+            overlayDownRef.current = e.target === e.currentTarget;
+          }}
+          onClick={() => {
+            if (overlayDownRef.current) closePreview();
+            overlayDownRef.current = false;
+          }}
+          role="presentation"
+        >
+          <div
+            ref={previewBoxRef}
+            className="fv-preview-box"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Pratinjau ${preview.item.name}`}
+            onClick={(e) => e.stopPropagation()}
+            style={
+              previewPos || previewSize
+                ? {
+                    transform: previewPos
+                      ? `translate(${previewPos.x}px, ${previewPos.y}px)`
+                      : undefined,
+                    width: previewSize ? previewSize.w : undefined,
+                    height: previewSize ? previewSize.h : undefined,
+                    // Ukuran hasil resize boleh sampai selebar/setinggi
+                    // viewport — lepas batas bawaan max-width/max-height.
+                    maxWidth: previewSize ? 'none' : undefined,
+                    maxHeight: previewSize ? 'none' : undefined,
+                  }
+                : undefined
+            }
+          >
+            {/* Bilah atas popup pratinjau: pegang dan geser untuk memindah,
+                tombol Sembunyikan langsung menyembunyikan popup. */}
+            <div
+              className="fv-preview-dragbar"
+              onPointerDown={onPreviewDragStart}
+              onPointerMove={onPreviewDragMove}
+              onPointerUp={onPreviewDragEnd}
+              onPointerCancel={onPreviewDragEnd}
+            >
+              <span className="fv-preview-grip" aria-hidden="true" />
+              <span className="fv-preview-draghint">Geser untuk memindah</span>
+              <button
+                type="button"
+                className="fv-preview-hide"
+                onClick={closePreview}
+                aria-label="Sembunyikan pratinjau"
+              >
+                Sembunyikan
+              </button>
+              <button
+                type="button"
+                className="fv-preview-close"
+                onClick={closePreview}
+                aria-label="Tutup pratinjau"
+              >
+                ✕
+              </button>
+            </div>
+            {/* Isi pratinjau: wadah yang bisa di-scroll — yang mengecil
+                saat resize hanya jendelanya, isinya tetap utuh. */}
+            <div className="fv-preview-body">
+            {isImage(preview.item) ? (
+              <img
+                className="fv-preview-img"
+                src={preview.url}
+                alt={preview.item.name}
+              />
+            ) : isTextItem(preview.item) ? (
+              previewTextState === 'loading' ? (
+                <p className="fv-preview-loading">Memuat isi file…</p>
+              ) : previewTextState === 'error' ? (
+                <p className="fv-preview-loading">
+                  Isi file tidak dapat dibaca.
+                </p>
+              ) : (
+                <pre className="fv-preview-text">{previewText ?? ''}</pre>
+              )
+            ) : isPdfItem(preview.item) ? (
+              <iframe
+                className="fv-preview-pdf"
+                src={preview.url}
+                title={preview.item.name}
+              />
+            ) : (
+              <div className="fv-preview-info">
+                <FileIcon />
+                <p className="fv-preview-info-text">
+                  Pratinjau tidak tersedia untuk jenis file ini.
+                </p>
+                <p className="fv-preview-meta">
+                  {formatBytes(preview.item.size)} •{' '}
+                  {preview.item.type || 'file'}
+                </p>
+              </div>
+            )}
+            <p className="fv-preview-name">{preview.item.name}</p>
+            <div className="fv-preview-actions">
+              <button
+                type="button"
+                className="fv-preview-download"
+                onClick={() => handlePreviewDownload(preview.item)}
+              >
+                Unduh
+              </button>
+            </div>
+            </div>
+            {/* Gagang resize di pojok kanan-bawah: seret untuk mengecilkan/
+                membesarkan jendela pratinjau (isi tidak berubah). */}
+            <div
+              className="fv-preview-resize"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Ubah ukuran pratinjau"
+              onPointerDown={onPreviewResizeStart}
+              onPointerMove={onPreviewResizeMove}
+              onPointerUp={onPreviewResizeEnd}
+              onPointerCancel={onPreviewResizeEnd}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

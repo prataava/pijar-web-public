@@ -538,7 +538,13 @@ body {
   width: min(480px, 100%);
   max-height: 70dvh;
   overflow: auto;
-  background: #2d2e30;
+  /* ITEM 7 (Des 2026): panel gelap semi-transparan + blur (senada popup
+     lain) — halaman di belakang samar terlihat; teks tetap kontras penuh
+     karena warna teks tidak berubah. Dipakai menu ⋮, pengalih tab, dan
+     panel "Pintasan keyboard". */
+  background: rgba(45, 46, 48, 0.85);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   border: 1px solid #5f636866;
   border-radius: 12px;
   box-shadow: 0 12px 32px #000000aa;
@@ -710,9 +716,9 @@ body {
 /* ---------- Google selection-search (Des 2026, video referensi user):
    gelembung kecil di dekat seleksi + bottom sheet daftar hasil dari
    /api/gsearch (Brave bila key dipasang, fallback Bing). Sheet putih
-   seperti hasil Google asli; gelembung pil gelap seperti toolbar
-   seleksi Chrome. z-index 55: di atas toolbar (20) + panel (40), di
-   bawah toast (60). ---------- */
+   semi-transparan + blur (ITEM 7) seperti hasil Google asli; gelembung
+   pil gelap seperti toolbar seleksi Chrome. z-index 55: di atas toolbar
+   (20) + panel (40), di bawah toast (60). ---------- */
 .gsel-bubble {
   position: fixed;
   transform: translateX(-50%);
@@ -803,7 +809,12 @@ body {
   z-index: 55;
   display: flex;
   flex-direction: column;
-  background: #fff;
+  /* ITEM 7 (Des 2026): sheet pencarian/terjemah semi-transparan + blur
+     (senada popup pratinjau) — halaman di belakang samar terlihat; isi
+     tetap terbaca, warna teks tidak berubah. */
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   color: #202124;
   border-radius: 16px 16px 0 0;
   box-shadow: 0 -8px 32px #00000080;
@@ -1141,9 +1152,11 @@ body {
 
 /* FILE-VAULT (Des 2026) — gaya popup "File Saya" (Simpanan File & Foto,
    IndexedDB lokal, tanpa server). Layar upload PUTIH (permintaan user
-   21:23 WIB): modal #ffffff, teks #202124, abu #5f6368, aksen #1a73e8,
-   pola .overlay/.panel/.gsheet. Mode "Samar" hanya mengubah latar modal
-   (semi-transparan putih + blur) — teks tetap kontras penuh. */
+   21:23 WIB): modal putih, teks #202124, abu #5f6368, aksen #1a73e8,
+   pola .overlay/.panel/.gsheet. ITEM 7 (Des 2026): modal DEFAULT kini
+   semi-transparan putih + blur (senada popup pratinjau); mode "Samar"
+   membuatnya LEBIH transparan lagi (0.55 + blur 8px) supaya toggle
+   tetap bermakna — teks tetap kontras penuh di kedua mode. */
 .fv-backdrop {
   position: fixed;
   inset: 0;
@@ -1159,7 +1172,10 @@ body {
   width: min(560px, 100%);
   max-height: 80dvh;
   overflow: auto;
-  background: #ffffff;
+  /* ITEM 7: default semi-transparan + blur (dulu #ffffff opak). */
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   border: 1px solid #dadce0;
   border-radius: 12px;
   box-shadow: 0 12px 32px #0000002e;
@@ -1172,9 +1188,11 @@ body {
   animation: panel-in 0.22s ease;
 }
 .fv-modal-samar {
-  background: rgba(255, 255, 255, 0.78);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  /* ITEM 7: Samar ON = LEBIH transparan dari default 0.78 (dulu inilah
+     satu-satunya mode transparan) — toggle tetap terlihat bedanya. */
+  background: rgba(255, 255, 255, 0.55);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 .fv-header {
   display: flex;

@@ -355,13 +355,16 @@ const ALREADY_RELAYED = /^\/(?:pijar\/|pijar-api\/|web\/|_next\/)/;
 function rewriteRootRelativeUrls(text: string, prefix: string): string {
   if (!prefix) return text;
   // Fast-path: every pattern below needs `="/` (or `= "/`, quote variants),
-  // a `, /` inside a srcset value, or `url(/` in CSS. When none of those
-  // byte sequences occur, no pattern can match — skip the four passes.
+  // a `, /` inside a srcset value, or `url(/` in CSS — plus the unquoted
+  // attribute shape `src=/...` (ITEM 3). When none of those byte
+  // sequences occur, no pattern can match — skip the passes.
   // (A false positive just runs the passes, as before; a false negative
   // would be a missed rewrite, so the guard covers every match shape:
-  // `=\s*["']/`, `,\s*/` for srcset continuations, `url\(\s*["']?/`.)
+  // `=\s*["']/`, `=\s*/` unquoted (attr name guarded), `,\s*/` for
+  // srcset continuations, `url\(\s*["']?/`.)
   if (
     !/=\s*["']\//.test(text) &&
+    !/\b(?:src|href|action|poster|data)\s*=\s*\//i.test(text) &&
     !/,\s*\//.test(text) &&
     !/url\(\s*["']?\//.test(text)
   ) {
@@ -380,6 +383,25 @@ function rewriteRootRelativeUrls(text: string, prefix: string): string {
   out = out.replace(
     /((?:src|href|action|poster|data)\s*=\s*["'])\/(?!\/|pijar\/|pijar-api\/|web\/|_next\/)/gi,
     `$1${prefix}/`,
+  );
+  // Unquoted attribute values: <script src=/s.js> (ITEM 3, Des 2026).
+  // example.com / example.org serve their script tag TANPA tanda kutip,
+  // jadi pass ber-tanda-kutip di atas tidak mengenainya: browser lalu
+  // meminta /s.js di origin proxy, middleware me-rewrite ke portal,
+  // dan R4 menjawab 404 — satu console error "Failed to load resource:
+  // 404" per navigasi, dan isi skripnya (paragraf terjemahan contoh)
+  // tidak pernah termuat. Bentuk ini di-rewrite ke dalam relay yang
+  // sama supaya skrip dimuat dari host asalnya (/web/<host>/s.js).
+  // Pengaman: karakter pertama sesudah "/" HARUS karakter path URL
+  // (bukan backslash/whitespace/dll) supaya literal regex JS seperti
+  // `src=/\.js$/` tidak ikut ter-rewrite; prefix yang sudah di-relay
+  // (pijar/|pijar-api/|web/|_next/) dikembalikan apa adanya.
+  out = out.replace(
+    /((?:src|href|action|poster|data)\s*=\s*)\/([A-Za-z0-9._~:!$&'()*+,;=%@-](?:[^\s"'<>`]*[A-Za-z0-9._~:!$&'()*+,;=%@-])?)/gi,
+    (m, pre, rest) => {
+      if (/^(?:pijar\/|pijar-api\/|web\/|_next\/)/.test(rest)) return m;
+      return `${pre}${prefix}/${rest}`;
+    },
   );
   // srcset="/a.png 1x, /b.png 2x"
   out = out.replace(
@@ -1799,11 +1821,20 @@ export async function proxyToUpstream(
   const search = qs ? `?${qs}` : "";
   const upstreamUrl = `${upstreamOrigin}/${path}${search}`;
 
-  // R4: /s.js on the portal 404s on every login load (observed: upstream
-  // answers 404 with a ~34 KB body that then gets the shim injected).
-  // Answer the 404 directly — no upstream round-trip, no shimmed body.
+  // R4: /s.js on the portal 404s upstream (observed: upstream answers
+  // 404 with a ~34 KB body that then gets the shim injected). Answer
+  // the 404 directly — no upstream round-trip, no shimmed body.
   // Explicitly no-store: a heuristically cached 404 would keep answering
   // 404 for up to a year if Pijar ever started serving this path.
+  // Koreksi atribusi (ITEM 3, Des 2026): halaman login Pijar sendiri
+  // TIDAK pernah meminta /s.js (jejak Playwright staging: 0 request
+  // saat login termuat). Yang meminta /s.js adalah halaman pihak
+  // ketiga di relay generik yang menulis tag script root-relative
+  // TANPA kutip (<script src=/s.js>, mis. example.com/.org) — sebelum
+  // rewriteRootRelativeUrls menangani bentuk tak berkutip itu, browser
+  // memintanya di origin proxy dan mendarat di sini. Sesudah perbaikan
+  // itu, /s.js halaman generik dimuat dari host asalnya sendiri
+  // (/web/<host>/s.js) dan tidak lagi sampai ke short-circuit ini.
   if (path === "s.js" && upstreamOrigin === `https://${PORTAL_HOST}`) {
     return new Response(null, {
       status: 404,
