@@ -1717,6 +1717,36 @@ body {
   color: #9aa0a6;
   white-space: nowrap;
 }
+/* SHORTCUT-MAP: baris daftar di panel "Pintasan keyboard" (menu ⋮).
+   Panel memakai .overlay/.panel yang sama seperti menu; hanya baris
+   daftar yang butuh gaya sendiri. */
+.sc-list {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 0 6px;
+}
+.sc-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 10px;
+  font-size: 14px;
+  color: #e8eaed;
+}
+.sc-row + .sc-row {
+  border-top: 1px solid #5f636822;
+}
+.sc-key {
+  flex: 0 0 auto;
+  min-width: 108px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #8ab4f8;
+  white-space: nowrap;
+}
+.sc-desc {
+  flex: 1 1 auto;
+}
 @media (max-width: 480px) {
   /* Layar kecil: modal jadi sheet bawah yang rapi (pola .gsheet). */
   .fv-backdrop {

@@ -28,6 +28,16 @@ import { classifyPrefetch, isSafeToPrefetch } from "@/lib/prefetch-safety";
 import FileVault from "../components/file-vault";
 /* FILE-VAULT: akhir */
 
+/* SHORTCUT-MAP: awal — ikon keyboard untuk item menu "Pintasan keyboard" */
+function IconKeyboard() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M20 5H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm-9 3h2v2h-2V8zm-4 0h2v2H7V8zm8 0h2v2h-2V8zm-4 4h2v2h-2v-2zm-4 0h2v2H7v-2zm8 0h2v2h-2v-2zm-8 4h8v2H7v-2zm10 0h2v2h-2v-2z" />
+    </svg>
+  );
+}
+/* SHORTCUT-MAP: akhir */
+
 const REAL_HOST = "siswa.pijarsekolah.id";
 const LOGIN_PATH = "/smaspergcikinijakarta/login";
 const PORTAL_PREFIX = "/pijar/portal";
@@ -698,6 +708,21 @@ export default function Page() {
   const [vaultOpen, setVaultOpen] = useState(false);
   /* FILE-VAULT: akhir */
 
+  /* SHORTCUT-MAP: awal — state panel "Pintasan keyboard" (daftar semua
+     shortcut, dibuka dari menu ⋮) + mirror ref-nya untuk listener keydown
+     (lihat efek SHORTCUT-MAP di bawah). */
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const shortcutsOpenRef = useRef(false);
+  useEffect(() => {
+    shortcutsOpenRef.current = shortcutsOpen;
+  }, [shortcutsOpen]);
+  /** Mirror ref untuk dispatcher shortcut (diisi tiap render oleh efek di
+   *  bawah runShortcut) — supaya listener keydown + handler postMessage
+   *  dari shim selalu memanggil versi terbaru tanpa re-register listener.
+   *  Pola ref-mirror sama seperti activeIdRef / trPageRef di file ini. */
+  const runShortcutRef = useRef<(combo: string) => boolean>(() => false);
+  /* SHORTCUT-MAP: akhir */
+
   /* FILE-VAULT-SHORTCUT: Ctrl+Shift+F membuka/menutup popup "File Saya"
      dengan cepat. Abaikan saat sedang mengetik di input/textarea/select
      atau saat tombol diulang (repeat), supaya tidak mengganggu ketikan. */
@@ -722,6 +747,52 @@ export default function Page() {
     window.addEventListener('keydown', onVaultKey);
     return () => window.removeEventListener('keydown', onVaultKey);
   }, []);
+  /* SHORTCUT-MAP: awal — satu listener untuk semua shortcut web
+     (Ctrl+Alt+<huruf>, pola sama seperti FILE-VAULT-SHORTCUT di atas).
+     Ctrl+Shift+F TIDAK disentuh — tetap di listener-nya sendiri dan
+     lolos dari guard di sini karena altKey-nya false.
+     - Abaikan saat mengetik di input/textarea/select/contentEditable
+       dan saat tombol diulang (repeat), supaya tidak mengganggu ketikan.
+     - preventDefault hanya untuk kombinasi yang dikenali (runShortcut
+       mengembalikan true).
+     - Esc dikecualikan dari guard mengetik: Esc di address bar sudah
+       blur (onKeyDown input) dan Esc harus tetap menutup sheet / panel
+       pintasan. Bila sheet/panel terbuka, hentikan propagasi supaya
+       handler Esc yang sudah ada (vault, restore Chrome) tidak ikut
+       jalan di tekanan yang sama — urutan prioritas §4.3 peta:
+       sheet → panel pintasan → (vault → tampilkan Chrome, oleh handler
+       lama). Bila sheet/panel tertutup, Esc dibiarkan lewat ke handler
+       lama seperti biasa. */
+  useEffect(() => {
+    const onWebKey = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (e.key === "Escape") {
+        if (gsheetRef.current || shortcutsOpenRef.current) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          runShortcutRef.current("esc");
+        }
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!e.ctrlKey || !e.altKey || e.shiftKey || e.metaKey) return;
+      const k = e.key.toLowerCase();
+      if (!runShortcutRef.current(k)) return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onWebKey);
+    return () => window.removeEventListener("keydown", onWebKey);
+  }, []);
+  /* SHORTCUT-MAP: akhir */
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -2619,6 +2690,17 @@ export default function Page() {
         }
       }
       if (!senderId || !senderFrame) return;
+      /* SHORTCUT-MAP: awal — jembatan shortcut dari shim (fokus di dalam
+         iframe). Pengirim sudah dipastikan iframe yang dikenal (cek di
+         atas) + origin aplikasi sendiri; combo yang tidak dikenal
+         ditolak runShortcut (return false). Aksi menargetkan tab aktif,
+         sama seperti shortcut parent. */
+      if (data.type === "pijar-shortcut") {
+        const combo = (data as { combo?: unknown }).combo;
+        if (typeof combo === "string") runShortcutRef.current(combo);
+        return;
+      }
+      /* SHORTCUT-MAP: akhir */
       if (data.type === "pijar-translate-collect") {
         // TERJEMAH HALAMAN: shim mengembalikan text node yang
         // dikumpulkannya. Hanya dari TAB AKTIF.
@@ -3662,6 +3744,77 @@ export default function Page() {
     }
   }, [activeId, showToast]);
 
+  /* SHORTCUT-MAP: awal — toggle "Situs desktop" sebagai useCallback
+     bernama, diekstrak VERBATIM dari onClick inline item menu (dulu
+     app/page.tsx:4236-4307) supaya shortcut Ctrl+Alt+D memanggil fungsi
+     yang sama persis dengan klik menu. Perilaku tidak berubah: rewrite
+     `src` semua tab (halaman live, mode baru), toast, lalu sinkronkan
+     state. Satu-satunya penyesuaian: `next` dibaca dari desktopModeRef
+     (bukan state `desktopMode`) supaya callback stabil dan bisa dipakai
+     dari dispatcher shortcut yang memakai ref-mirror. setMenuOpen tetap
+     urusan pemanggil (klik menu menutup menu; shortcut sudah menutupnya
+     di runShortcut). */
+  const toggleDesktopMode = useCallback(() => {
+    // P1-7: menu tetap menutup (ala Chrome), tapi status toggle
+    // langsung terlihat lewat toast + badge DESKTOP persisten.
+    const next = !desktopModeRef.current;
+    // FIX-HISTORY-BACK + B2.1: with `src` decoupled from `path`,
+    // the toggle must rewrite every tab's `src` itself
+    // (same page, new ?__pijar_desktop) — the param change
+    // is what makes the iframe reload with the new mode.
+    // B2.1: URL TIDAK PERNAH dibangun dari tab.path yang bisa
+    // basi. Untuk tiap tab, baca lokasi LIVE dari contentWindow
+    // (seperti reloadActive): bila ada, reload halaman live
+    // itu dengan mode baru dan segarkan path tab; bila iframe
+    // belum termuat (about:blank), path tab adalah target yang
+    // diminta — aman dipakai; bila lokasi tidak bisa dibaca
+    // (cross-origin), JANGAN sentuh src tab itu sama sekali.
+    setTabs((prev) =>
+      prev.map((t) => {
+        let live: Target | null = null;
+        let unreadable = false;
+        try {
+          const frame = iframeRefs.current[t.id];
+          const loc = frame?.contentWindow?.location ?? null;
+          if (loc && loc.href !== "about:blank") {
+            // t.path adalah konteks untuk pemetaan exam-strip:
+            // lokasi live /cbt/... dipetakan kembali ke relay
+            // /pijar-api/exam/cbt/... — toggle me-reload relay,
+            // bukan path hasil-strip.
+            live = parseRelayLocation(loc.pathname, loc.search, loc.hash, t.path);
+          }
+        } catch {
+          unreadable = true;
+        }
+        if (unreadable) return t;
+        const target: Target = live ?? {
+          kind: t.kind,
+          host: t.host,
+          path: t.path,
+        };
+        return {
+          ...t,
+          kind: target.kind,
+          host: target.host,
+          path: target.path,
+          src: iframeSrc(target, next),
+        };
+      }),
+    );
+    showToast(next ? "Mode desktop aktif" : "Mode desktop nonaktif");
+    // TOGGLE-FIX (2 Des 2026): sinkronkan state dengan toggle.
+    // Tanpa ini, `desktopMode` tetap bernilai lama: badge
+    // DESKTOP / aria-pressed tidak berubah, dan cap tab baru
+    // (desktopStampRef, disinkron dari `desktopMode` di
+    // openNewTab/navigateActive/dll.) tetap memakai mode lama.
+    // Tidak ada efek yang menulis ulang `src` saat `desktopMode`
+    // berubah (hanya mirror desktopModeRef + persist + re-register
+    // listener), jadi ini tidak memicu reload ganda — reload
+    // tab di atas (batch-1) tetap satu-satunya reload.
+    setDesktopMode(next);
+  }, [showToast]);
+  /* SHORTCUT-MAP: akhir */
+
   // Hide / restore the whole Chrome-like UI. The iframes stay mounted (and
   // their sessions alive) — only the toolbar collapses via CSS and a small
   // floating button appears to bring it back. Escape restores it too.
@@ -3787,6 +3940,83 @@ export default function Page() {
     showToast("Alamat disalin");
     setMenuOpen(false);
   }, [realUrl, showToast]);
+
+  /* SHORTCUT-MAP: awal — dispatcher SATU PINTU untuk semua shortcut web.
+     Dipanggil dari dua tempat: (1) listener keydown parent di atas
+     (fokus di UI parent), (2) handler postMessage "pijar-shortcut" dari
+     shim (fokus di dalam iframe — lihat lib/bridge-shim.ts). Keduanya
+     memicu handler yang sama persis, jadi perilaku shortcut identik dari
+     mana pun ditekan. Fungsi biasa (bukan useCallback) yang dibuat ulang
+     tiap render dan dicerminkan ke runShortcutRef — closure-nya selalu
+     membaca state terbaru (chromeHidden, vaultOpen, activeId, realUrl).
+     Mengembalikan true bila kombinasi dikenali + dijalankan, false bila
+     tidak (pemanggil lalu membiarkan event lewat ke handler lain).
+     Combo: huruf kecil "n/r/d/t/g/h/c/o/b/l/p/w/m" (Ctrl+Alt+<huruf>),
+     "vault" (Ctrl+Shift+F dari shim — listener parent-nya sendiri yang
+     menangani bila fokus di parent), "esc" (rantai prioritas §4.3 peta:
+     sheet → panel pintasan → vault → tampilkan Chrome). */
+  const runShortcut = (combo: string): boolean => {
+    if (combo === "esc") {
+      if (gsheet) {
+        setGsheet(null);
+        return true;
+      }
+      if (shortcutsOpen) {
+        setShortcutsOpen(false);
+        return true;
+      }
+      if (vaultOpen) {
+        // Dari shim (fokus di iframe) listener Esc vault sendiri tidak
+        // jalan — tutup popup langsung. Dari parent, cabang ini tidak
+        // pernah tercapai: listener keydown di atas hanya mendelegasikan
+        // Esc bila sheet/panel terbuka, jadi urutan pratinjau-dulu-baru-
+        // popup milik file-vault tetap berlaku di sana.
+        setVaultOpen(false);
+        return true;
+      }
+      if (chromeHidden) {
+        restoreChrome();
+        return true;
+      }
+      return false;
+    }
+    if (combo === "vault") {
+      setMenuOpen(false);
+      setVaultOpen((v) => !v);
+      return true;
+    }
+    const actions: Record<string, () => void> = {
+      n: () => openNewTab(),
+      r: () => reloadActive(),
+      d: () => toggleDesktopMode(),
+      t: () => togglePageTranslate(),
+      g: () => toggleOcrTranslate(),
+      h: () => (chromeHidden ? restoreChrome() : hideChrome()),
+      c: () => copyAddress(),
+      o: () => window.open(realUrl, "_blank", "noopener"),
+      b: () => navigateActive(LOGIN_PATH),
+      l: () => {
+        addrInputRef.current?.focus();
+        addrInputRef.current?.select();
+      },
+      p: () => setSwitcherOpen(true),
+      w: () => closeTab(activeId),
+      m: () => setMenuOpen((v) => !v),
+    };
+    const run = actions[combo];
+    if (!run) return false;
+    // Seperti File Saya: tutup menu dulu — kecuali 'm' yang memang
+    // me-toggle menu itu sendiri.
+    if (combo !== "m") setMenuOpen(false);
+    run();
+    return true;
+  };
+  // Cerminkan dispatcher terbaru ke ref tiap render (tanpa dep array —
+  // sengaja jalan setiap render, seperti pola ref-mirror lain di file ini).
+  useEffect(() => {
+    runShortcutRef.current = runShortcut;
+  });
+  /* SHORTCUT-MAP: akhir */
 
   return (
     <div
@@ -4221,6 +4451,7 @@ export default function Page() {
           <div className="panel" onClick={(e) => e.stopPropagation()}>
             <button className="menu-item" type="button" onClick={openNewTab}>
               <IconPlus /> Tab baru
+              <span className="fv-menu-hint">Ctrl+Alt+N</span>
             </button>
             <button
               className="menu-item"
@@ -4231,6 +4462,7 @@ export default function Page() {
               }}
             >
               <IconReload /> Muat ulang
+              <span className="fv-menu-hint">Ctrl+Alt+R</span>
             </button>
             <button
               className="menu-item"
@@ -4238,63 +4470,10 @@ export default function Page() {
               aria-pressed={desktopMode}
               data-testid="desktop-mode-toggle"
               onClick={() => {
-                // P1-7: menu tetap menutup (ala Chrome), tapi status toggle
-                // langsung terlihat lewat toast + badge DESKTOP persisten.
-                const next = !desktopMode;
-                // FIX-HISTORY-BACK + B2.1: with `src` decoupled from `path`,
-                // the toggle must rewrite every tab's `src` itself
-                // (same page, new ?__pijar_desktop) — the param change
-                // is what makes the iframe reload with the new mode.
-                // B2.1: URL TIDAK PERNAH dibangun dari tab.path yang bisa
-                // basi. Untuk tiap tab, baca lokasi LIVE dari contentWindow
-                // (seperti reloadActive): bila ada, reload halaman live
-                // itu dengan mode baru dan segarkan path tab; bila iframe
-                // belum termuat (about:blank), path tab adalah target yang
-                // diminta — aman dipakai; bila lokasi tidak bisa dibaca
-                // (cross-origin), JANGAN sentuh src tab itu sama sekali.
-                setTabs((prev) =>
-                  prev.map((t) => {
-                    let live: Target | null = null;
-                    let unreadable = false;
-                    try {
-                      const frame = iframeRefs.current[t.id];
-                      const loc = frame?.contentWindow?.location ?? null;
-                      if (loc && loc.href !== "about:blank") {
-                        // t.path adalah konteks untuk pemetaan exam-strip:
-                        // lokasi live /cbt/... dipetakan kembali ke relay
-                        // /pijar-api/exam/cbt/... — toggle me-reload relay,
-                        // bukan path hasil-strip.
-                        live = parseRelayLocation(loc.pathname, loc.search, loc.hash, t.path);
-                      }
-                    } catch {
-                      unreadable = true;
-                    }
-                    if (unreadable) return t;
-                    const target: Target = live ?? {
-                      kind: t.kind,
-                      host: t.host,
-                      path: t.path,
-                    };
-                    return {
-                      ...t,
-                      kind: target.kind,
-                      host: target.host,
-                      path: target.path,
-                      src: iframeSrc(target, next),
-                    };
-                  }),
-                );
-                showToast(next ? "Mode desktop aktif" : "Mode desktop nonaktif");
-                // TOGGLE-FIX (2 Des 2026): sinkronkan state dengan toggle.
-                // Tanpa ini, `desktopMode` tetap bernilai lama: badge
-                // DESKTOP / aria-pressed tidak berubah, dan cap tab baru
-                // (desktopStampRef, disinkron dari `desktopMode` di
-                // openNewTab/navigateActive/dll.) tetap memakai mode lama.
-                // Tidak ada efek yang menulis ulang `src` saat `desktopMode`
-                // berubah (hanya mirror desktopModeRef + persist + re-register
-                // listener), jadi ini tidak memicu reload ganda — reload
-                // tab di atas (batch-1) tetap satu-satunya reload.
-                setDesktopMode(next);
+                // SHORTCUT-MAP: logika toggle dipindah ke useCallback
+                // toggleDesktopMode (di atas) supaya shortcut Ctrl+Alt+D
+                // memanggil fungsi yang sama persis.
+                toggleDesktopMode();
                 setMenuOpen(false);
               }}
             >
@@ -4305,6 +4484,7 @@ export default function Page() {
               >
                 {desktopMode ? "✓" : ""}
               </span>
+              <span className="fv-menu-hint">Ctrl+Alt+D</span>
             </button>
             <button
               className="menu-item"
@@ -4323,6 +4503,7 @@ export default function Page() {
               >
                 {trPage[activeTab.id]?.enabled ? "✓" : ""}
               </span>
+              <span className="fv-menu-hint">Ctrl+Alt+T</span>
             </button>
             <button
               className="menu-item"
@@ -4355,6 +4536,7 @@ export default function Page() {
                   ? "✓"
                   : ""}
               </span>
+              <span className="fv-menu-hint">Ctrl+Alt+G</span>
             </button>
             <div className="menu-sep" />
             {/* FILE-VAULT: awal — item menu "File Saya" (sesudah separator
@@ -4373,6 +4555,7 @@ export default function Page() {
             {/* FILE-VAULT: akhir */}
             <button className="menu-item" type="button" onClick={copyAddress}>
               <IconCopy /> Salin alamat
+              <span className="fv-menu-hint">Ctrl+Alt+C</span>
             </button>
             <button
               className="menu-item"
@@ -4383,6 +4566,7 @@ export default function Page() {
               }}
             >
               <IconOpen /> Buka di browser
+              <span className="fv-menu-hint">Ctrl+Alt+O</span>
             </button>
             <button
               className="menu-item"
@@ -4391,7 +4575,23 @@ export default function Page() {
               onClick={hideChrome}
             >
               <IconExpand /> Sembunyikan tampilan Chrome
+              <span className="fv-menu-hint">Ctrl+Alt+H</span>
             </button>
+            {/* SHORTCUT-MAP: awal — item menu "Pintasan keyboard": membuka
+                panel daftar lengkap semua shortcut (ditutup dengan Esc /
+                tombol Tutup di panel). */}
+            <button
+              className="menu-item"
+              type="button"
+              data-testid="shortcuts-menu-item"
+              onClick={() => {
+                setMenuOpen(false);
+                setShortcutsOpen(true);
+              }}
+            >
+              <IconKeyboard /> Pintasan keyboard
+            </button>
+            {/* SHORTCUT-MAP: akhir */}
             <div className="menu-sep" />
             <div className="menu-note">
               Halaman apa pun dibuka lewat server aplikasi ini agar bisa tampil
@@ -4401,6 +4601,60 @@ export default function Page() {
           </div>
         </div>
       )}
+
+      {/* SHORTCUT-MAP: awal — panel daftar lengkap pintasan keyboard.
+          Dibuka dari item menu "Pintasan keyboard". Ditutup dengan Esc
+          (rantai prioritas di listener SHORTCUT-MAP), klik di luar panel,
+          atau tombol Tutup. Panel memakai .overlay/.panel yang sama
+          seperti menu ⋮ — tanpa CSS baru kecuali baris daftar (.sc-*)
+          di app/globals.css. */}
+      {shortcutsOpen && (
+        <div className="overlay" onClick={() => setShortcutsOpen(false)}>
+          <div
+            className="panel"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-label="Pintasan keyboard"
+            data-testid="shortcuts-modal"
+          >
+            <h2>Pintasan keyboard</h2>
+            <div className="sc-list">
+              {[
+                ["Ctrl+Alt+N", "Tab baru"],
+                ["Ctrl+Alt+R", "Muat ulang tab aktif"],
+                ["Ctrl+Alt+D", "Situs desktop (nyala/mati)"],
+                ["Ctrl+Alt+T", "Terjemah halaman (nyala/mati)"],
+                ["Ctrl+Alt+G", "Terjemah gambar / OCR (nyala/mati)"],
+                ["Ctrl+Alt+H", "Sembunyikan / tampilkan Chrome"],
+                ["Ctrl+Alt+C", "Salin alamat tab aktif"],
+                ["Ctrl+Alt+O", "Buka alamat di browser"],
+                ["Ctrl+Alt+B", "Beranda (kembali ke login)"],
+                ["Ctrl+Alt+L", "Fokus address bar"],
+                ["Ctrl+Alt+P", "Pengalih tab"],
+                ["Ctrl+Alt+W", "Tutup tab aktif"],
+                ["Ctrl+Alt+M", "Buka / tutup menu ini"],
+                ["Ctrl+Shift+F", "File Saya (buka / tutup)"],
+                ["Esc", "Tutup sheet / panel ini, tampilkan Chrome"],
+              ].map(([keys, label]) => (
+                <div className="sc-row" key={keys}>
+                  <span className="sc-key">{keys}</span>
+                  <span className="sc-desc">{label}</span>
+                </div>
+              ))}
+            </div>
+            <button
+              className="menu-item"
+              type="button"
+              data-testid="shortcuts-close"
+              onClick={() => setShortcutsOpen(false)}
+            >
+              Tutup
+              <span className="fv-menu-hint">Esc</span>
+            </button>
+          </div>
+        </div>
+      )}
+      {/* SHORTCUT-MAP: akhir */}
 
       {/* FILE-VAULT: awal — popup Simpanan File & Foto (komponen
           mengembalikan null saat tertutup, jadi aman dirender di sini) */}

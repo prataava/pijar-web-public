@@ -808,6 +808,46 @@ try{
       return __blockedKeyCombo(e) && !__isEditableTarget(e.target);
     }catch(err){ return false; }
   };
+  /* SHORTCUT BRIDGE (Des 2026, SHORTCUT-MAP): parent window keydown
+     TIDAK menerima tombol saat fokus di dalam iframe — jadi shortcut
+     web (Ctrl+Alt+<huruf> + Ctrl+Shift+F) tidak jalan dari sini. Jembatan
+     ini menangkap kombinasi shortcut yang terdaftar di dalam iframe dan
+     postMessage {type:"pijar-shortcut", combo:"<huruf>|vault|esc"} ke
+     parent, yang memicu handler yang sama seperti shortcut parent
+     (runShortcut di app/page.tsx). HANYA kombinasi terdaftar yang
+     diteruskan — tombol lain tidak pernah dikirim.
+     Guard sama seperti parent: abaikan saat mengetik di
+     input/textarea/select/contentEditable + abaikan e.repeat. Esc
+     diteruskan juga supaya sheet/panel/vault bisa ditutup dan Chrome
+     bisa ditampilkan lagi dari dalam iframe (rantai prioritas Esc ada
+     di parent; bila tidak ada yang terbuka, parent tidak melakukan
+     apa-apa).
+     Didaftarkan SEBELUM handler swallow di bawah supaya kombinasi yang
+     ikut masuk daftar blokir proctoring (Ctrl+Alt+N/R/T/G/H/C/L/W —
+     ctrlKey + huruf itu) tetap sampai ke jembatan sebelum halaman
+     disembunyikan dari halaman (stopImmediatePropagation di handler
+     swallow memblokir listener yang terdaftar sesudahnya). Kombinasi
+     yang TIDAK masuk daftar blokir (D/O/B/P/M) tetap terlihat oleh
+     halaman — jembatan ini TIDAK menambah daftar blokir (itu logika
+     proctoring, jangan disentuh); risikonya dicatat di laporan
+     implementasi. Tanpa preventDefault: tidak ada default browser
+     untuk kombinasi ini, dan halaman harus tetap menerima tombol lain
+     apa adanya. */
+  var __shortcutCombos = {n:1,r:1,d:1,t:1,g:1,h:1,c:1,o:1,b:1,l:1,p:1,w:1,m:1};
+  var __shortcutBridge = function(e){
+    try{
+      if(e.repeat) return;
+      var k = (e.key || "").toLowerCase();
+      var isEsc = e.key === "Escape";
+      var isVault = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && k === "f";
+      var isWeb = e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && !!__shortcutCombos[k];
+      if(!isEsc && !isVault && !isWeb) return;
+      if(!isEsc && __isEditableTarget(e.target)) return;
+      var combo = isEsc ? "esc" : (isVault ? "vault" : k);
+      try{ window.parent.postMessage({type:"pijar-shortcut", combo: combo}, window.location.origin); }catch(err){}
+    }catch(err){}
+  };
+  __addInternal(window, "keydown", __shortcutBridge, true);
   /* Idle-activity tracking for the ping below: last real activity
      time and last real pointer position. Defined before the keydown
      handler so it can record key activity too. */
