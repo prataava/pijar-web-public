@@ -34,13 +34,34 @@ else {
   check('no corrupt s+- range in minified shim', !code.includes('s+-'));
   check('formula strip class keeps \\s', /\[0-9[^\]]*\\s[^\]]*\]/.test(code));
   check('element symbols table present', code.includes('He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca'));
-  // Extract the real formula functions (Zr=__trFormulaInfo, Jr=__trIsFormulaText,
-  // Qr=__trInFormulaContext, tn=__trFormulaNode) and run them with fake DOM.
-  const a = code.indexOf('var fe="He|Li');
-  const b = code.indexOf('function en(t)');
-  if (a === -1 || b === -1) { console.log('  FAIL cannot locate formula fns in minified shim'); failures++; }
+  // Extract the formula functions and run them with fake DOM.
+  // R3: diambil dari SUMBER (lib/bridge-shim.ts, nama stabil
+  // __trIsFormulaText/__trFormulaNode), BUKAN dari shim minified —
+  // terser mengganti nama lokal (fe->pe, Zr->Qr, ...) tiap kali shim
+  // berubah, jadi pencari nama hasil-mangle di sini patah pada
+  // perubahan shim yang tidak terkait (terbukti R3: 'var fe=' hilang
+  // padahal logika rumus utuh). Logika yang diuji SAMA (minifier hanya
+  // mengganti nama lokal); byte shim yang disajikan tetap dijaga tiga
+  // check di atas + marker minify-shim.cjs + tes live bagian C.
+  // Template shim harus di-cook dulu (seperti minify-shim.cjs):
+  // sumber menulis backslash ganda, cook mengubahnya ke bentuk asli.
+  const formulaFns = (() => {
+    try {
+      const srcTs = fs.readFileSync(path.join(REPO, 'lib', 'bridge-shim.ts'), 'utf8');
+      const bi = srcTs.indexOf('BRIDGE_SHIM');
+      const open = srcTs.indexOf('`', bi);
+      const close = srcTs.indexOf('`', open + 1);
+      if (bi === -1 || open === -1 || close === -1) return null;
+      const cooked = new Function('return `' + srcTs.slice(open + 1, close) + '`')();
+      const a = cooked.indexOf('var __TR_ELEMENT_SYMS = "He|Li');
+      const b = cooked.indexOf('function __trSkip(node){');
+      if (a === -1 || b === -1) return null;
+      return new Function(cooked.slice(a, b) + '; return { Jr: __trIsFormulaText, tn: __trFormulaNode };')();
+    } catch (e) { return null; }
+  })();
+  if (!formulaFns) { console.log('  FAIL cannot locate formula fns in shim source'); failures++; }
   else {
-    eval(code.slice(a, b));
+    const { Jr, tn } = formulaFns;
     const el = (tag, children) => ({ tagName: tag, children: children || [] });
     const sub = el('SUB');
     const p = el('P', [sub]);

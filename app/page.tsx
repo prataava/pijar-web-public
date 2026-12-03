@@ -1122,6 +1122,11 @@ export default function Page() {
   // TERLAMBAT dari dokumen yang sama (panel dipertahankan) dari
   // dokumen BARU (panel dibersihkan).
   const trOcrDocRef = useRef(new Map<string, Document | null>());
+  // R3-OCR-NAV: dokumen per tab yang terakhir terlihat poll 300 ms —
+  // dipakai syncTabFromFrame untuk mendeteksi navigasi PENUH saat
+  // contentDocument BERGANTI (commit, sebelum load selesai), supaya
+  // panel OCR dibersihkan seketika itu juga, bukan sesudah load.
+  const trNavDocRef = useRef(new Map<string, Document | null>());
   // R2-ITEM3 (3b): debounce re-kick OCR sesudah pijar-nav (navigasi
   // SPA) — cermin trNavDebounceRef untuk terjemah halaman (800 ms).
   const trOcrNavDebounceRef = useRef<number | undefined>(undefined);
@@ -4401,6 +4406,17 @@ export default function Page() {
         return;
       }
       /* SHORTCUT-MAP: akhir */
+      /* R3-OCR-NAV: dokumen pengirim mulai unload (navigasi penuh /
+         reload) — panel OCR milik dokumen itu langsung basi: tutup
+         SEKARANG, jangan tunggu load dokumen baru selesai. No-op bila
+         tab ini bukan pemilik run OCR (lihat clearOcrPanelOnNav).
+         Pengirim sudah dipastikan iframe yang dikenal + origin sendiri
+         (cek di atas); tidak ada path yang perlu divalidasi — pesannya
+         memang tentang dokumen pengirim yang sedang unload. */
+      if (data.type === "pijar-nav-start") {
+        clearOcrPanelOnNav(senderId);
+        return;
+      }
       if (data.type === "pijar-translate-collect") {
         // TERJEMAH HALAMAN: shim mengembalikan text node yang
         // dikumpulkannya. Hanya dari TAB AKTIF.
@@ -5057,6 +5073,25 @@ export default function Page() {
   const syncTabFromFrame = useCallback(
     (id: string, frame: HTMLIFrameElement | null) => {
       if (!frame) return;
+      // R3-OCR-NAV: navigasi PENUH terdeteksi di sini saat
+      // contentDocument BERGANTI (commit, sebelum load selesai) — panel
+      // OCR milik dokumen lama langsung basi: bersihkan SEKARANG, jangan
+      // tunggu onLoad. Backstop untuk pesan pijar-nav-start shim yang
+      // hilang (shim tidak ada / navigasi tanpa unload). Navigasi SPA
+      // tidak mengganti dokumen → tidak ada clear palsu. contentDocument
+      // null (unload / cross-origin) dilewati — doc baru yang muncul
+      // sesudahnya tetap terdeteksi karena prev masih doc lama.
+      try {
+        const doc = frame.contentDocument ?? null;
+        if (doc) {
+          const prevDoc = trNavDocRef.current.get(id);
+          if (prevDoc && prevDoc !== doc) clearOcrPanelOnNav(id);
+          if (prevDoc !== doc) trNavDocRef.current.set(id, doc);
+        }
+      } catch {
+        // contentDocument tidak bisa dibaca — bukan navigasi yang bisa
+        // dipastikan; onLoad tetap menjadi backstop terakhir.
+      }
       try {
         const loc = frame.contentWindow?.location ?? null;
         if (!loc || loc.href === "about:blank") {
@@ -5104,7 +5139,7 @@ export default function Page() {
         }
       }
     },
-    [applyReported],
+    [applyReported, clearOcrPanelOnNav],
   );
   /** INSTANT-PAINT: tandai tab siap begitu dokumen di dalam iframe
    *  benar-benar menampilkan konten (input/tombol/tautan atau teks) —

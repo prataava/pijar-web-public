@@ -57,6 +57,7 @@ const MARKERS = [
   "pointermove",
   "touchstart",
   "pijar-nav",
+  "pijar-nav-start",
   "pijar-shortcut",
   "pijar-desktop-mode",
   "pijar-translate",

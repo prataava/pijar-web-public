@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>r3-ocr-a — Photosynthesis</title>
+<script src="/shim.js"></script>
+</head><body>
+<h1>Photosynthesis — halaman A</h1>
+<p id="caption">The pictures below contain English words.</p>
+<canvas id="cv1" width="700" height="60" style="border:1px solid #888;"></canvas>
+<br>
+<canvas id="cv2" width="700" height="60" style="border:1px solid #888;"></canvas>
+<p><a id="to-b" href="r3-ocr-b.html">Ke halaman Chlorophyll (B)</a></p>
+<script>
+  function draw(id, text){ var c=document.getElementById(id); var x=c.getContext('2d'); x.font='28px sans-serif'; x.fillStyle='#000'; x.fillText(text, 10, 38); }
+  draw('cv1', 'Practice makes perfect in every language.');
+  draw('cv2', 'The quick brown fox jumps over the lazy dog.');
+</script>
+</body></html>

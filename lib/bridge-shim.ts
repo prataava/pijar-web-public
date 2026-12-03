@@ -1643,6 +1643,24 @@ try{
     else { window.addEventListener("popstate", notify); }
   }catch(e){}
 }catch(e){}
+/* R3-OCR-NAV (panel OCR basi pasca-navigasi): notify() di atas hanya
+   menyala untuk navigasi SPA (pushState/replaceState/popstate).
+   Navigasi penuh (klik link MPA, mis. Wikipedia) tidak mengirim
+   pijar-nav dari dokumen lama — parent baru tahu sesudah load dokumen
+   baru selesai, sehingga panel OCR basi menutupi halaman baru selama
+   load. Beri tahu parent SAAT dokumen ini mulai unload, supaya panel
+   langsung dibersihkan. Didaftarkan lewat bypass native (listener
+   beforeunload milik page code tetap diblok seperti semula; listener
+   internal ini tidak terlihat page dan tidak menambah sinyal deteksi
+   apa pun — pesannya hanya ke parent satu origin). Handler yang hanya
+   postMessage tidak memicu dialog konfirmasi "leave site".
+   Fire-and-forget: poll 300 ms parent adalah backstop bila pesan ini
+   hilang. */
+try{
+  var __navStart = function(){ try{ window.parent.postMessage({ type: "pijar-nav-start" }, window.location.origin); }catch(e){} };
+  if(typeof __addInternal === "function"){ __addInternal(window, "beforeunload", __navStart); }
+  else { window.addEventListener("beforeunload", __navStart); }
+}catch(e){}
 /* 6b. window.open + Navigation-API interception.
    The portal builds exam links as plain <a href> AND as code-driven
    navigations (window.location.href = studentUrl on the maintenance
