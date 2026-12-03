@@ -820,9 +820,11 @@ export default function Page() {
        ini: listener ini hanya pernah bertindak untuk kombinasi
        terdaftar (runShortcut menolak sisanya tanpa efek samping),
        dan tombol lain lolos tanpa preventDefault.
-     - R2-MERGE: pengecualian untuk "m" — Ctrl+Alt+M saat fokus di
-       input/address bar TETAP diabaikan seperti sebelum ronde 2
-       (keputusan user pending); lihat carve-out di onWebKey.
+     - FIX-CTRLALTM (4 Des 06:08 WIB): pengecualian "m" dihapus atas
+       keputusan user ("Ya, perbaiki juga") — Ctrl+Alt+M kini mengikuti
+       pola yang sama seperti kombinasi terdaftar lain dan jalan juga
+       dari input/address bar. Carve-out ronde 2 untuk "m" di onWebKey
+       dihapus; shim blocklist proctoring TIDAK disentuh.
      - preventDefault hanya untuk kombinasi yang dikenali (runShortcut
        mengembalikan true).
      - Esc dikecualikan dari guard mengetik: Esc di address bar sudah
@@ -850,23 +852,6 @@ export default function Page() {
       }
       if (!e.ctrlKey || !e.altKey || e.shiftKey || e.metaKey) return;
       const k = e.key.toLowerCase();
-      // R2-MERGE: Ctrl+Alt+M saat fokus di input/address bar DIKECUALIKAN
-      // dari penghapusan guard (3a) — keputusan user soal M di address bar
-      // masih pending, ronde 2 tidak menyentuhnya. Guard editable lama
-      // dipertahankan HANYA untuk "m" (menu); kombinasi terdaftar lain
-      // tetap jalan dari input.
-      if (k === "m") {
-        const target = e.target as HTMLElement | null;
-        if (
-          target &&
-          (target.tagName === "INPUT" ||
-            target.tagName === "TEXTAREA" ||
-            target.tagName === "SELECT" ||
-            target.isContentEditable)
-        ) {
-          return;
-        }
-      }
       if (!runShortcutRef.current(k)) return;
       e.preventDefault();
     };

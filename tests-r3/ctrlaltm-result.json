@@ -1,0 +1,40 @@
+{
+  "at": "2026-12-03T23:11:38.830Z",
+  "results": [
+    {
+      "check": "S1 menu terbuka dari address bar (Ctrl+Alt+M)",
+      "ok": true,
+      "detail": "menu \"Tab baru\" terlihat"
+    },
+    {
+      "check": "S2 menu tertutup dari address bar (Ctrl+Alt+M lagi)",
+      "ok": true,
+      "detail": "menu \"Tab baru\" hilang"
+    },
+    {
+      "check": "S3a menu terbuka dari fokus halaman (Ctrl+Alt+M)",
+      "ok": true,
+      "detail": "menu \"Tab baru\" terlihat"
+    },
+    {
+      "check": "S3b menu tertutup dari fokus halaman (Ctrl+Alt+M lagi)",
+      "ok": true,
+      "detail": "menu \"Tab baru\" hilang"
+    },
+    {
+      "check": "S4 Esc menutup menu",
+      "ok": true,
+      "detail": "menu terbuka lalu hilang sesudah Esc"
+    },
+    {
+      "check": "S5 Ctrl+Alt+N dari address bar buka tab baru (regresi)",
+      "ok": true,
+      "detail": "tab 1 -> 2"
+    },
+    {
+      "check": "pageerror",
+      "ok": true,
+      "detail": "0 pageerror"
+    }
+  ]
+}
